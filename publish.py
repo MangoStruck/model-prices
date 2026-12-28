@@ -14,7 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
@@ -27,18 +27,17 @@ OWNER, REPOSITORY = "MangoStruck", "MangoStruck/model-prices"
 BOT = "github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"
 MAIN = "refs/remotes/origin/main"
 MOST_CHANGES = 40
+PAGE = "https://platform.claude.com/docs/en/about-claude/pricing"
 
-# Why a change waits for the owner: the title of its pull request, and what that says.
+# Why a change waits for the owner: the title of its pull request, and what that says first.
 REASONS = {
     "unconfirmed": ("Add prices for {}", "This model is new on the official page, and LiteLLM's list lacks it or has "
                     "other prices. If the two agree while this is open and its prices are unedited, the job publishes "
                     "the model and closes this."),
     "many": ("Add prices for {}", "This model is new on the official page. It waits for you because there were more "
              "than 4 new ones at once, which a misread page looks like, or because an earlier run stopped half way."),
-    "price": ("Change the price of {}", "The official page has a new price for this model. Before you merge, check "
-              "the day it starts: that is `from` in the file."),
-    "fast": ("Change the fast mode of {}", "The official page has a new fast mode for this model. Before you merge, "
-             "check the day it starts: that is `from` in the file."),
+    "price": ("Change the price of {}", "The official page has a new price for this model."),
+    "fast": ("Change the fast mode of {}", "The official page has a new fast mode for this model."),
 }
 NEEDS_FILE = ("price", "fast")  # The others need a model without one.
 KINDS = (("publish", "new"), *(("propose", why) for why in REASONS))
@@ -70,6 +69,9 @@ def accept(plan: str, repo: Path, today: date) -> dict:
                           f"{change['why']!r} change")
         if bool(held) != ("from" in entry):
             raise Problem(f"the plan: {model_id} must have a from if it has a price file, and none if not")
+        # Yesterday, because a run can cross midnight. Any other day could replace an old price.
+        if held and entry["from"] not in (today.isoformat(), (today - timedelta(days=1)).isoformat()):
+            raise Problem(f"the plan: {model_id} must start today or yesterday, not {entry['from']!r}")
         check_model(model_id, {"revised": today.isoformat(), "prices": placed(held, entry)}, today)
         kept.append(change)
     added = sum(change["why"] not in NEEDS_FILE for change in kept)
@@ -85,7 +87,7 @@ def prices(entry: dict) -> dict:
 
 def placed(held: list[dict], entry: dict) -> list[dict]:
     """A model's entries with a new one in date order, in place of one that starts the same day."""
-    day = str(entry.get("from", ""))  # Not checked yet. `check_model` refuses anything but a date.
+    day = entry.get("from", "")
     return [*(old for old in held if old.get("from", "") < day), entry,
             *(old for old in held if old.get("from", "") > day)]
 
@@ -98,21 +100,25 @@ def own_pulls(answer: list[dict]) -> list[dict]:
             lines = (pull["body"] or "").splitlines()
             reasons = [why for why in REASONS if f"Reason: {why}" in lines]
             found.append({"number": pull["number"], "state": "MERGED" if pull["merged_at"] else pull["state"].upper(),
-                          "why": reasons[0] if len(reasons) == 1 else None})
+                          "why": reasons[0] if len(reasons) == 1 else None, "head": pull["head"]["sha"]})
     return found
 
 
-def step(change: dict, branch_exists: bool, pulls: list[dict], branch_file: dict | None) -> str:
+def step(change: dict, found_at: str, pulls: list[dict], branch_file: dict | None) -> str:
     """What to do about a change. One pull request, in any state, is the owner's to answer, so there is no second.
 
     The one exception is a new model whose request was opened because the sources disagreed. Once they agree, and while
     it is open and its prices are unedited, the job publishes the model.
+
+    `found_at` is the commit `branch_file` was read from, or "" when there is no branch. A request that GitHub says is
+    at another commit was changed since, so it counts as edited.
     """
     if pulls:
         waiting = [(pull["state"], pull["why"]) for pull in pulls] == [("OPEN", "unconfirmed")]
-        unedited = branch_file is not None and branch_file.get("prices") == [change["entry"]]
+        unedited = (pulls[0]["head"] == found_at and branch_file is not None
+                    and branch_file.get("prices") == [change["entry"]])
         return "commit-and-close" if change["do"] == "publish" and waiting and unedited else "nothing"
-    if branch_exists:
+    if found_at:
         return "open-existing-branch"
     return "commit" if change["do"] == "publish" else "open"
 
@@ -120,8 +126,11 @@ def step(change: dict, branch_exists: bool, pulls: list[dict], branch_file: dict
 def pull_text(model_id: str, entry: dict, why: str) -> tuple[str, str]:
     """A pull request's title and body: fixed sentences, the id and the numbers. `own_pulls` reads the last line."""
     title, text = REASONS[why]
+    check = ("the day it starts: that is `from` in the file." if why in NEEDS_FILE else
+             "that the id is the one the API uses: a wrong id prices nothing.")
     return title.format(model_id), "\n".join([
-        text, "", "```json", dumps(prices(entry)).strip(), "```", "",
+        text, "", f"Before you merge, check that [the official page]({PAGE}) still shows this price, and check {check}",
+        "", "```json", dumps(prices(entry)).strip(), "```", "",
         "Closing this without merging turns the change down for as long as this model's published prices stay as they "
         "are.", "", f"Reason: {why}"])
 
@@ -144,14 +153,14 @@ def pulls_for(name: str) -> list[dict]:
     return own_pulls(found)
 
 
-def on_branch(name: str, path: str) -> tuple[bool, dict | None]:
-    """Whether a branch is there, and the file it holds, or None when that can't be read."""
-    ref = f"refs/remotes/origin/{name}"
-    exists = ref in git("for-each-ref", "--format=%(refname)").decode().splitlines()
+def on_branch(name: str, path: str) -> tuple[str, dict | None]:
+    """The commit a branch is at, or "" when there is none, and the file in it, or None when that can't be read."""
+    rows = git("for-each-ref", "--format=%(refname) %(objectname)").decode().splitlines()
+    found_at = dict(row.split() for row in rows).get(f"refs/remotes/origin/{name}", "")
     try:
-        return exists, parse_json(git("show", f"{ref}:{path}"), path)
+        return found_at, parse_json(git("show", f"{found_at}:{path}"), path) if found_at else None
     except Problem:
-        return exists, None
+        return found_at, None
 
 
 def prepare(today: date) -> dict[str, str]:
@@ -188,13 +197,13 @@ def send(made: str, name: str) -> None:
     git("push", "--quiet", "origin", f"{made}:refs/heads/{name}")
 
 
-def carry_out(change: dict, held: list[dict], dates: dict[str, str], today: date) -> str:
-    """Does what one change needs, and says what that was."""
+def carry_out(change: dict, held: list[dict], dates: dict[str, str], today: date, only_branch: bool = False) -> str:
+    """Does what one change needs, and says what that was. `only_branch` stops before the pull request is opened."""
     model_id, entry, why = change["id"], change["entry"], change["why"]
     path, name = f"prices/{model_id}.json", branch(model_id, held, entry)
     pulls = pulls_for(name)
-    exists, file = on_branch(name, path)
-    action = step(change, exists, pulls, file)
+    found_at, file = on_branch(name, path)
+    action = step(change, found_at, pulls, file)
     if action == "nothing":
         return f"left alone, because pull request {pulls[0]['number']} is for the same change"
     doc = {"revised": max([today.isoformat(), *dates.values()]), "prices": placed(held, entry)}
@@ -210,6 +219,8 @@ def carry_out(change: dict, held: list[dict], dates: dict[str, str], today: date
     title, body = pull_text(model_id, entry, why)
     if action == "open":
         send(commit(path, doc, "w", title, dates, today), name)
+    if only_branch:
+        return "has its branch"
     gh("pr", "create", "--repo", REPOSITORY, "--base", "main", "--head", name, "--title", title, "--body", body)
     return "waits for the owner in a new pull request"
 
@@ -217,6 +228,16 @@ def carry_out(change: dict, held: list[dict], dates: dict[str, str], today: date
 def renew_checked(dates: dict[str, str], today: date) -> str:
     send(commit("checked.json", {"checked": today.isoformat()}, "w", "Confirm the prices", dates, today), "main")
     return "renewed"
+
+
+def attempt(name: str, act: partial) -> bool:
+    """Does one thing and says what that was. Whatever goes wrong with it, the others still get their turn."""
+    try:
+        print(f"{name}: {act()}", flush=True)
+    except Exception as error:
+        print(f"{name}: {one_line(f'{type(error).__name__}: {error}')}", file=sys.stderr)
+        return False
+    return True
 
 
 def main() -> int:
@@ -228,19 +249,19 @@ def main() -> int:
     except (Problem, OSError) as error:
         print(f"Nothing was published. {one_line(error)}", file=sys.stderr)
         return 1
-    todo = [(change["id"], partial(carry_out, change, models.get(change["id"], []))) for change in plan["changes"]]
+    acts = [(change, partial(carry_out, change, models.get(change["id"], []), dates, today))
+            for change in plan["changes"]]
+    # A model with a branch waits for the owner, whatever a later run finds. So with more than 4 new models, each gets
+    # its branch before any gets a pull request. Else a run could stop half way, the owner could merge one, and the
+    # next run would publish the rest as only 4.
+    batch = [attempt(change["id"], partial(act, only_branch=True)) for change, act in acts if change["why"] == "many"]
+    todo = [(change["id"], act) for change, act in acts if change["why"] != "many" or all(batch)]
     if plan["checked"]:
-        todo.append(("checked.json", renew_checked))
-    if not todo:
+        todo.append(("checked.json", partial(renew_checked, dates, today)))
+    if not batch and not todo:
         print("Nothing to publish.")
-    failed = False
-    for name, act in todo:
-        try:
-            print(f"{name}: {act(dates, today)}", flush=True)
-        except Exception as error:  # Whatever goes wrong with one, the others still get their turn.
-            print(f"{name}: {one_line(f'{type(error).__name__}: {error}')}", file=sys.stderr)
-            failed = True
-    return int(failed)
+    done = [attempt(name, act) for name, act in todo]
+    return int(not all(batch + done))
 
 
 if __name__ == "__main__":

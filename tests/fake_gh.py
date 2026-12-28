@@ -5,21 +5,33 @@ Each call is noted with the branches the remote held at that moment, so a test c
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
-PAGE = 30  # GitHub's own page size. gh prints one list per page.
+# Current versions of gh ask for 100 a page and merge the pages into one list. Older ones print one list per page.
+# `publish.py` reads either form, and this prints the harder one, in short pages.
+PAGE = 30
 
 
 def main() -> int:
     file, words = Path(os.environ["FAKE_GH"]), sys.argv[1:]
     state = json.loads(file.read_text())
     git = ["git", "--git-dir", state["remote"]]
+    if state["owner_moves"]:  # What the owner does to a branch after the job has read it.
+        name, commit = state["owner_moves"]
+        subprocess.run([*git, "update-ref", f"refs/heads/{name}", commit], check=True)
     rows = subprocess.run([*git, "for-each-ref", "--format=%(refname:short) %(objectname)"], check=True,
                           capture_output=True, text=True).stdout.splitlines()
-    state["calls"].append({"words": words, "remote": dict(row.split() for row in rows)})
+    remote = dict(row.split() for row in rows)
+    state["calls"].append({"words": words, "remote": remote})
+    for pull in state["pulls"]:  # A request follows its branch for as long as there is one.
+        pull["head"]["sha"] = remote.get(pull["head"]["ref"], pull["head"]["sha"])
     refused = any(part in " ".join(words) for part in state["refuse"])
+    if any(part in " ".join(words) for part in state["kill"]):
+        os.kill(os.getppid(), signal.SIGKILL)  # The run dies here, and so does whatever it was about to do.
+        return 1
     if refused:
         print(state["error"], file=sys.stderr)
     elif any(part in " ".join(words) for part in state["garble"]):
@@ -35,7 +47,8 @@ def main() -> int:
         values = dict(zip(words[2::2], words[3::2]))
         state["pulls"].append({"number": len(state["pulls"]) + 1, "state": "open", "merged_at": None,
                                "title": values["--title"], "body": values["--body"],
-                               "head": {"ref": values["--head"], "repo": {"full_name": values["--repo"]}}})
+                               "head": {"ref": values["--head"], "sha": remote[values["--head"]],
+                                        "repo": {"full_name": values["--repo"]}}})
     elif words[:2] == ["pr", "close"]:
         state["pulls"][int(words[2]) - 1]["state"] = "closed"
     else:

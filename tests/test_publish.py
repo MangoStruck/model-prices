@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,69 +41,78 @@ def plan(*changes, checked=False):
     return dumps({"changes": list(changes), "checked": checked})
 
 
-def pull(state="OPEN", why="unconfirmed"):
-    return {"number": 7, "state": state, "why": why}
+HERE, ELSEWHERE = "1" * 40, "2" * 40  # The commit a branch was found at, and another one.
+
+
+def pull(state="OPEN", why="unconfirmed", head=HERE):
+    return {"number": 7, "state": state, "why": why, "head": head}
 
 
 def answer(number, ref, repository="MangoStruck/model-prices", state="open", merged=False, body=""):
     """A pull request as GitHub's API describes it."""
     return {"number": number, "state": state, "merged_at": "2026-12-25T00:00:00Z" if merged else None, "body": body,
-            "head": {"ref": ref, "repo": repository and {"full_name": repository}}}
+            "head": {"ref": ref, "sha": HERE, "repo": repository and {"full_name": repository}}}
 
 
 class Step(unittest.TestCase):
-    """One test per row of the brief's table."""
+    """What to do about a change, for each state its branch, its pull requests and the file in them can be in."""
     UNEDITED = {"revised": "2026-12-20", "prices": [A]}
     EDITED = {"revised": "2026-12-20", "prices": [B]}
     ANSWERS = [pull(state, why) for state in ("OPEN", "CLOSED", "MERGED") for why in (*REASONS, None)]
 
     def test_a_confirmed_new_model_is_committed(self):
-        self.assertEqual(step(new("claude-a"), False, [], None), "commit")
+        self.assertEqual(step(new("claude-a"), "", [], None), "commit")
 
     def test_one_that_was_unconfirmed_is_committed_and_its_request_closed(self):
-        self.assertEqual(step(new("claude-a"), True, [pull()], self.UNEDITED), "commit-and-close")
+        self.assertEqual(step(new("claude-a"), HERE, [pull()], self.UNEDITED), "commit-and-close")
 
     def test_one_that_waits_for_any_other_reason_keeps_waiting(self):
         for why in ("many", "price", "fast", None):
             with self.subTest(why=why):
-                self.assertEqual(step(new("claude-a"), True, [pull(why=why)], self.UNEDITED), "nothing")
+                self.assertEqual(step(new("claude-a"), HERE, [pull(why=why)], self.UNEDITED), "nothing")
 
     def test_one_the_owner_edited_is_left_alone(self):
         for file in (self.EDITED, self.UNEDITED | {"prices": [A, since("2026-12-01", B)]}, {"prices": A}, {}, None):
             with self.subTest(file=file):
-                self.assertEqual(step(new("claude-a"), True, [pull()], file), "nothing")
+                self.assertEqual(step(new("claude-a"), HERE, [pull()], file), "nothing")
+
+    def test_one_whose_branch_moved_since_it_was_read_is_left_alone(self):
+        """GitHub says the request is at another commit, so the owner may have edited it a moment ago."""
+        for commit, head in ((HERE, ELSEWHERE), ("", HERE)):
+            with self.subTest(commit=commit):
+                self.assertEqual(step(new("claude-a"), commit, [pull(head=head)], self.UNEDITED), "nothing")
 
     def test_a_branch_left_without_a_request_gets_one(self):
         for file in (self.UNEDITED, self.EDITED, None):
             for change in (new("claude-a"), propose("claude-a")):
                 with self.subTest(file=file, do=change["do"]):
-                    self.assertEqual(step(change, True, [], file), "open-existing-branch")
+                    self.assertEqual(step(change, HERE, [], file), "open-existing-branch")
 
     def test_the_owners_answer_stands(self):
         for file in (self.UNEDITED, self.EDITED, None):
             for state in ("CLOSED", "MERGED"):
                 with self.subTest(file=file, state=state):
-                    self.assertEqual(step(new("claude-a"), file is not None, [pull(state)], file), "nothing")
-                    self.assertEqual(step(new("claude-a"), True, [pull(state), pull()], file), "nothing")
+                    self.assertEqual(step(new("claude-a"), HERE if file else "", [pull(state)], file), "nothing")
+                    self.assertEqual(step(new("claude-a"), HERE, [pull(state), pull()], file), "nothing")
 
     def test_a_proposal_opens_one_request_and_no_second(self):
-        self.assertEqual(step(propose("claude-a"), False, [], None), "open")
+        self.assertEqual(step(propose("claude-a"), "", [], None), "open")
         for file in (self.UNEDITED, self.EDITED, None):
             for there in self.ANSWERS:
                 with self.subTest(file=file, there=there):
-                    self.assertEqual(step(propose("claude-a"), file is not None, [there], file), "nothing")
+                    self.assertEqual(step(propose("claude-a"), HERE if file else "", [there], file), "nothing")
 
     def test_five_new_models_wait_even_when_one_is_merged(self):
         """The next run finds four, which it would publish. They were opened because there were more, so they wait."""
         for number in range(2, 6):
-            self.assertEqual(step(new(f"claude-{number}"), True, [pull(why="many")], self.UNEDITED), "nothing")
+            self.assertEqual(step(new(f"claude-{number}"), HERE, [pull(why="many")], self.UNEDITED), "nothing")
 
     def test_a_price_that_comes_back_is_a_new_change(self):
         """A is committed and its request closed by the job, B is merged, and the page goes back to A."""
         closed = {branch("claude-a", [], A), branch("claude-a", [A], B)}
         back = branch("claude-a", [A, since("2026-12-01", B)], since(TODAY, A))
         self.assertNotIn(back, closed)
-        self.assertEqual(step(propose("claude-a", since(TODAY, A), "price"), False, [], None), "open")
+        self.assertEqual(step(propose("claude-a", since(TODAY, A), "price"), "", [], None), "open")
 
 
 class OwnPulls(unittest.TestCase):
@@ -113,7 +123,8 @@ class OwnPulls(unittest.TestCase):
         forks += [answer(98, name, None), answer(99, name, "MangoStruck/model-prices-2")]
         self.assertEqual(own_pulls(forks), [])
         own = answer(100, name, body="Reason: unconfirmed")
-        self.assertEqual(own_pulls([*forks, own]), [{"number": 100, "state": "OPEN", "why": "unconfirmed"}])
+        self.assertEqual(own_pulls([*forks, own]),
+                         [{"number": 100, "state": "OPEN", "why": "unconfirmed", "head": HERE}])
 
     def test_the_state_tells_merged_from_closed(self):
         found = own_pulls([answer(1, "x"), answer(2, "x", state="closed"), answer(3, "x", state="closed", merged=True)])
@@ -131,6 +142,23 @@ class OwnPulls(unittest.TestCase):
             with self.subTest(why=why):
                 _, body = pull_text("claude-a", since(TODAY, A), why)
                 self.assertEqual(own_pulls([answer(1, "x", body=body)])[0]["why"], why)
+
+
+class PullText(unittest.TestCase):
+    def test_it_says_what_the_owner_must_check(self):
+        for why in REASONS:
+            with self.subTest(why=why):
+                _, body = pull_text("claude-a", since(TODAY, A), why)
+                self.assertIn("(https://platform.claude.com/docs/en/about-claude/pricing) still shows", body)
+                self.assertEqual("a wrong id prices nothing" in body, why in ("unconfirmed", "many"))
+                self.assertEqual("`from`" in body, why in ("price", "fast"))
+
+    def test_only_the_id_and_the_numbers_differ(self):
+        for why in REASONS:
+            with self.subTest(why=why):
+                title, body = pull_text("claude-a", A, why)
+                self.assertEqual(pull_text("claude-b", B, why),
+                                 (title.replace("claude-a", "claude-b"), body.replace('"output": 20', '"output": 25')))
 
 
 class Placed(unittest.TestCase):
@@ -239,6 +267,16 @@ class Accept(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.refused(plan(propose("claude-old", C | {"from": bad}, "price")), "claude-old")
 
+    def test_a_new_price_starts_today_or_yesterday(self):
+        """The plan was made just now, or just before midnight. Another day could replace an old price."""
+        for days in (0, 1):
+            change = propose("claude-old", since(TODAY - timedelta(days=days), C), "price")
+            self.assertEqual(self.accept(plan(change))["changes"], [change])
+        for day in ("2026-12-01", TODAY - timedelta(days=2), TODAY + timedelta(days=1), "2062-12-25", "1990-01-01"):
+            for why in ("price", "fast"):
+                with self.subTest(day=day, why=why):
+                    self.refused(plan(propose("claude-old", since(day, C), why)), "claude-old", "today or yesterday")
+
     def test_a_change_that_is_already_published_is_dropped(self):
         """The plan of a run that is started again can be older than what the last try published."""
         self.hold("claude-1", A)
@@ -326,7 +364,8 @@ class Publish(unittest.TestCase):
         self.env = {"PATH": str(self.bin), "HOME": str(self.folder), "FAKE_GH": str(self.folder / "gh.json"),
                     "GIT_CONFIG_GLOBAL": str(self.folder / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
         (self.folder / "gitconfig").write_text("[user]\n\tname = owner\n\temail = owner@example.com\n")
-        self.gh(calls=[], pulls=[], refuse=[], garble=[], error="refused", main_moves_to=None, remote=str(self.remote))
+        self.gh(calls=[], pulls=[], refuse=[], garble=[], kill=[], error="refused", owner_moves=None,
+                main_moves_to=None, remote=str(self.remote))
 
         self.git("init", "-q", "--bare", "-b", "main", str(self.remote), cwd=self.folder)
         self.git("clone", "-q", str(self.remote), str(self.clone), cwd=self.folder)
@@ -358,6 +397,12 @@ class Publish(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "owner")
         self.git("push", "-q", "origin", f"HEAD:refs/heads/{ref}")
         return self.git("rev-parse", "HEAD")
+
+    def save_for_later(self):
+        """The same, but no branch is at the commit yet. The stand-in can move one there while the job runs."""
+        commit = self.save("later")
+        self.git("push", "-q", "origin", ":refs/heads/later")
+        return commit
 
     def gh(self, **changes):
         """The stand-in's state, after these changes to it."""
@@ -396,7 +441,7 @@ class Publish(unittest.TestCase):
                               env=self.env | {"PLAN": plan(*changes, checked=checked) if text is None else text})
         self.assertEqual(done.returncode, status, done.stdout + done.stderr)
         self.assertNotIn("Traceback", done.stderr)
-        self.assertEqual(done.stderr == "", status == 0, done.stderr)
+        self.assertEqual(done.stderr == "", status <= 0, done.stderr)  # Below 0, a signal stopped it.
         for line in (done.stdout + done.stderr).splitlines():
             self.assertFalse(line.lstrip().startswith("::") or "##[" in line, line)
         self.assertEqual(self.git("status", "--porcelain"), "")  # Its own folder is never touched.
@@ -468,6 +513,17 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.branches(), {"main": self.first, name: edited})
         self.assertEqual(self.calls("pr", "close"), [])
 
+    def test_a_request_the_owner_edits_while_the_job_runs_stays(self):
+        self.run_job(propose("claude-new"))
+        name = branch("claude-new", [], A)
+        self.git("checkout", "-q", "--detach", self.branches()[name])
+        self.hold("claude-new", B, revised=self.today)
+        edited = self.save_for_later()
+        self.gh(owner_moves=[name, edited])
+        self.run_job(new("claude-new"))
+        self.assertEqual(self.branches(), {"main": self.first, name: edited})
+        self.assertEqual(self.calls("pr", "close"), [])
+
     def test_a_request_that_cannot_be_closed_stays_open_and_the_owner_hears(self):
         self.run_job(propose("claude-new"))
         self.gh(refuse=["pr close"])
@@ -482,9 +538,7 @@ class Publish(unittest.TestCase):
         """A commit someone else made on top of `main`, which `main` can be moved to while the job runs."""
         self.git("checkout", "-q", "--detach", "origin/main")
         (self.clone / "README.md").write_text("theirs")
-        commit = self.save("rival")
-        self.git("push", "-q", "origin", ":refs/heads/rival")
-        return commit
+        return self.save_for_later()
 
     def test_a_commit_that_lost_the_race_is_refused_not_forced(self):
         self.run_job(propose("claude-new"))
@@ -507,11 +561,16 @@ class Publish(unittest.TestCase):
         self.run_here(new("claude-new"), checked=True, status=1)
         self.assertEqual(self.branches(), {"main": self.first})
 
-    def test_a_refused_commit_neither_stops_nor_joins_the_next(self):
+    def refuse_commits_with(self, model_id):
+        """Makes the remote refuse every commit that holds this model. Returns the file that does it."""
         hook = self.remote / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\nwhile read old new ref; do\n"
-                        "git cat-file -e $new:prices/claude-1.json 2>/dev/null && exit 1\ndone\nexit 0\n")
+                        f"git cat-file -e $new:prices/{model_id}.json 2>/dev/null && exit 1\ndone\nexit 0\n")
         hook.chmod(0o755)
+        return hook
+
+    def test_a_refused_commit_neither_stops_nor_joins_the_next(self):
+        self.refuse_commits_with("claude-1")
         done = self.run_job(new("claude-1"), new("claude-2"), propose("claude-3"), status=1)
         self.assertIn("claude-1", done.stderr)
         self.assertNotIn("claude-2", done.stderr)
@@ -624,6 +683,30 @@ class Publish(unittest.TestCase):
             self.assertEqual(self.branches()["main"], self.first)
             [opened] = self.gh()["pulls"]
             self.assertIn("Reason: many", opened["body"].splitlines())
+
+    def test_what_is_left_of_a_big_batch_waits_even_after_the_run_that_found_it_died(self):
+        """Once the owner merges one, the page has only 4 new models, which a later run could take for safe ones."""
+        names = [branch(f"claude-{number}", [], A) for number in range(1, 6)]
+        self.gh(kill=[f"--head {names[1]}"])
+        self.run_job(*[propose(f"claude-{number}", why="many") for number in range(1, 6)], status=-signal.SIGKILL)
+        [opened] = self.gh()["pulls"]
+        self.git("update-ref", "refs/heads/main", names[0], cwd=self.remote)
+        self.gh(kill=[], pulls=[opened | {"state": "closed", "merged_at": "2026-12-25T00:00:00Z"}])
+        self.run_job(*[new(f"claude-{number}") for number in range(2, 6)])
+        self.assertEqual(self.subjects("main"), ["Add prices for claude-1"])
+        self.assertEqual([pull["head"]["ref"] for pull in self.gh()["pulls"]], names)
+
+    def test_a_big_batch_gets_no_request_until_every_branch_is_there(self):
+        changes = [propose(f"claude-{number}", why="many") for number in range(1, 6)]
+        hook = self.refuse_commits_with("claude-5")
+        done = self.run_job(*changes, propose("claude-old", since(self.today, B), "price"), status=1)
+        self.assertIn("claude-5", done.stderr)
+        self.assertEqual([pull["title"] for pull in self.gh()["pulls"]], ["Change the price of claude-old"])
+        hook.unlink()
+        self.run_job(*changes)
+        _, first, *more = self.calls("pr", "create")
+        self.assertLessEqual({branch(f"claude-{number}", [], A) for number in range(1, 6)}, set(first["remote"]))
+        self.assertEqual(len(more), 4)
 
     def test_a_hundred_requests_from_forks_hide_nothing(self):
         names = {number: branch(f"claude-{number}", [], A) for number in (1, 2)}

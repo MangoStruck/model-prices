@@ -1,7 +1,8 @@
 """The rules a price must pass before it is published, and the one document the site serves.
 
 GaugeGlass applies the same rules to what it downloads and drops what fails them. Here a failure stops the
-build instead, so the version already online stays. An unknown field is an error only here: it is a typo.
+build instead, so the version already online stays. Two rules are only here: an unknown field is an error, because it
+is a typo, and so is a number of over 20 digits, because a few very long ones could fill the file.
 
 Values are quoted with repr() in messages, so text from a file cannot start a new line in a job's log.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 MODEL_ID = re.compile(r"^claude-[a-z0-9-]{1,60}$")
 PRICES = ("input", "cacheWrite5m", "cacheWrite1h", "cacheRead", "output")
 MAX_BYTES = 262_144  # The app stops reading here.
+MOST_DIGITS = 20
 
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -47,7 +49,8 @@ def check_model(model_id: str, doc: dict, today: date) -> None:
         _check_fields(file, where, entry, required=PRICES, optional=("from", "fast", "longPrompt"))
         _check_prices(file, where, entry)
         if "fast" in entry and not (_is_number(entry["fast"]) and 1 <= entry["fast"] <= 10):
-            raise Problem(f"{file}: {where}.fast must be a number from 1 to 10, not {entry['fast']!r}")
+            raise Problem(f"{file}: {where}.fast must be a number from 1 to 10 in at most {MOST_DIGITS} digits, not "
+                          f"{entry['fast']!r}")
         if "longPrompt" in entry:
             _check_long_prompt(file, f"{where}.longPrompt", entry["longPrompt"])
         if index == 0:
@@ -180,7 +183,10 @@ def _is_day(value: object) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, Decimal) and value.is_finite()
+    """A finite number that takes at most 20 digits to write out."""
+    if not (isinstance(value, Decimal) and value.is_finite() and abs(value.adjusted()) < MOST_DIGITS):
+        return False  # So one like 1E+999999999 is never written out to count its digits.
+    return sum(map(str.isdigit, _written(value, ""))) <= MOST_DIGITS
 
 
 def _check_day(file: str, field: str, value: object) -> None:
@@ -203,9 +209,9 @@ def _check_fields(file: str, where: str, value: object, required: tuple, optiona
 def _check_prices(file: str, where: str, entry: dict) -> None:
     for name in PRICES:
         value = entry[name]
-        # The app reads a price as a Double, where a tiny enough one becomes 0.
-        if not (_is_number(value) and float(value) > 0 and value <= 1000):
-            raise Problem(f"{file}: {where}.{name} must be a number above 0 and at most 1000, not {value!r}")
+        if not (_is_number(value) and 0 < value <= 1000):
+            raise Problem(f"{file}: {where}.{name} must be a number above 0 and at most 1000, in at most {MOST_DIGITS} "
+                          f"digits, not {value!r}")
     if entry["cacheRead"] > entry["input"]:
         raise Problem(f"{file}: {where}.cacheRead is {entry['cacheRead']}, above the input price, {entry['input']}")
 
@@ -215,5 +221,6 @@ def _check_long_prompt(file: str, where: str, value: object) -> None:
     over = value["over"]
     # The app reads the token count as a 64-bit whole number.
     if not (_is_number(over) and 0 < over < 2**63 and over == over.to_integral_value()):
-        raise Problem(f"{file}: {where}.over must be a whole number of tokens above 0, not {over!r}")
+        raise Problem(f"{file}: {where}.over must be a whole number of tokens above 0, in at most {MOST_DIGITS} "
+                      f"digits, not {over!r}")
     _check_prices(file, where, value)

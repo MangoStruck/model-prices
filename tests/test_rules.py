@@ -23,12 +23,12 @@ def without(entry, field):
 
 
 class CheckModel(unittest.TestCase):
-    def refused(self, document, field, model_id="claude-opus-5-6"):
+    def refused(self, document, *words):
         """The document is refused, and the message names its file and the field."""
         with self.assertRaises(Problem) as caught:
-            check_model(model_id, document, TODAY)
-        self.assertIn(f"prices/{model_id}.json", str(caught.exception))
-        self.assertIn(field, str(caught.exception))
+            check_model("claude-opus-5-6", document, TODAY)
+        for word in ("prices/claude-opus-5-6.json", *words):
+            self.assertIn(word, str(caught.exception))
 
     def test_a_model_that_uses_every_field_is_accepted(self):
         check_model("claude-opus-5-6", doc(GOOD), TODAY)
@@ -52,8 +52,18 @@ class CheckModel(unittest.TestCase):
     def test_a_price_of_1000_is_accepted(self):
         check_model("claude-opus-5-6", doc(GOOD | {"output": D("1000")}), TODAY)
 
-    def test_a_price_the_app_would_read_as_zero_is_refused(self):
-        self.refused(doc(GOOD | {"cacheRead": D("1E-400")}), "cacheRead")
+    def test_a_number_that_takes_over_20_digits_to_write_is_refused(self):
+        """A few such could fill the whole file. A tiny one is also a price the app would read as 0."""
+        for good in ("0.1234567890123456789", "1E-19", "0.1" + "0" * 40):
+            with self.subTest(good=good):
+                check_model("claude-opus-5-6", doc(GOOD | {"cacheRead": D(good)}), TODAY)
+        for bad in ("0.12345678901234567891", "1E-20", "1E-400", "0." + "3" * 5000):
+            for field in GOOD:
+                with self.subTest(bad=bad[:30], field=field):
+                    self.refused(doc(GOOD | {field: D(bad)}), f"prices[0].{field}", "20 digits")
+                    self.refused(doc(GOOD | {"longPrompt": LONG | {field: D(bad)}}), f"longPrompt.{field}", "20 digits")
+        self.refused(doc(GOOD | {"fast": D("3.33333333333333333333")}), "fast", "20 digits")
+        self.refused(doc(GOOD | {"longPrompt": LONG | {"over": D("1E+999999999")}}), "longPrompt.over", "20 digits")
 
     def test_each_missing_price_is_refused(self):
         for field in GOOD:
