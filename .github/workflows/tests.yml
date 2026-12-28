@@ -1,0 +1,34 @@
+# Runs only on a push, which needs write access. Nothing a stranger does starts it.
+name: tests
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests
+
+      - name: Build the site
+        run: python3 build.py --out out
+
+      # A branch is compared with the commit it left main at, so one older than the newest price still passes.
+      # This is what turns GitHub's Revert button red before anyone merges it.
+      - name: No date goes back and no model is removed
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            base=$(git rev-parse --verify "HEAD^1")
+          else
+            base=$(git merge-base origin/main HEAD)
+          fi
+          python3 follows.py --base "$base"
