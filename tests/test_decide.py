@@ -1,5 +1,6 @@
-"""What the job proposes: one test per row of the design's table of situations, and the cases between them."""
+"""What the job proposes, for each way the official page and LiteLLM's list can differ from the published prices."""
 
+import json
 import unittest
 from datetime import date
 from decimal import Decimal as D
@@ -150,6 +151,19 @@ class TodaysSources(unittest.TestCase):
                 do, why = ("propose", "unconfirmed") if model_id in dropped else ("publish", "new")
                 self.assertEqual(proposals(self.page, self.second, others, TODAY),
                                  [{"do": do, "id": model_id, "entry": entry, "why": why}])
+
+
+    def test_a_long_prompt_price_litellm_writes_in_a_new_way_waits_for_the_owner(self):
+        """Only that model waits."""
+        rows = json.loads((FIXTURES / "litellm.json").read_text(encoding="utf-8"))
+        for field in ("tiered_pricing", "input_cost_per_token_above_1m_tokens"):
+            row = rows["claude-opus-5-6"] | {field: [{"range": [0, 1000000]}]}
+            second = sources.litellm(json.dumps(rows | {"claude-opus-5-6": row}).encode())
+            held = {name: [entry] for name, entry in self.page.items() if not name.startswith("claude-opus-5-")}
+            with self.subTest(field=field):
+                found = proposals(self.page, second, held, TODAY)
+                self.assertEqual([(change["id"], change["why"]) for change in found],
+                                 [("claude-opus-5-6", "unconfirmed"), ("claude-opus-5-5", "new")])
 
 
 class Branch(unittest.TestCase):

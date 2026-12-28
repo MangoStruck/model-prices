@@ -21,6 +21,9 @@ _MARKUP = re.compile(r"```|~~~|<(?!/?(?:sup|Note|Tip)\b)[A-Za-z/!?]")  # All but
 _EXPLAINED = ("* **MTok:**", "*<sup>")  # The legend and the footnotes, which mention prices but list none.
 _MARKS = re.compile(r"(?:<sup>[0-9]+</sup>)+(?= |$)")  # Footnote marks, but never inside a price or a version.
 _NAME = re.compile(r"Claude(?: (?:[A-Z][A-Za-z]*|[0-9]+(?:\.[0-9]+)*))+")  # Not "Claude Opus 5.6 and Claude Opus 5.5".
+# Words that say when a price starts or ends. In small letters, "may" is not a month.
+_TIMED = re.compile(r"\b(?:(?i:from|through|until|starting|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|"
+                    r"july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)|May|MAY)\b")
 _PROMPTS = re.compile(r"\(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3})*) tokens\)")
 _PRICE = re.compile(r"\$([0-9]{1,9}(?:\.[0-9]{1,9})?)(?: USD)? / MTok")
 
@@ -28,6 +31,7 @@ _LISTED = {"input": "input_cost_per_token", "cacheWrite5m": "cache_creation_inpu
            "cacheWrite1h": "cache_creation_input_token_cost_above_1hr", "cacheRead": "cache_read_input_token_cost",
            "output": "output_cost_per_token"}
 _LISTED_LONG = re.compile(rf"(?:{'|'.join(_LISTED.values())})_above_([0-9]+)k_tokens")
+_LISTED_OTHER = re.compile(r"tiered_pricing|_above_.+_tokens(?!_batches$)")  # Unless it is one of the above.
 _DATED = re.compile(r"-[0-9]{8}$")  # A snapshot, which is priced as the model it belongs to.
 
 
@@ -37,8 +41,7 @@ def official(markdown: str) -> dict[str, dict]:
     fast_section = _section(lines, _PAGE_FAST)  # Taken out first, in case it is inside the other section.
     prices_section = _section(lines, _PAGE_PRICES)
     # Models could move to a table of their own. The fast mode table's column names are too common to look for.
-    for table in _tables(lines):
-        header = next(line for line in table if "|" in line)
+    for header in _headers(lines):
         if _PAGE_COLUMNS["input"] in _cells(header):
             raise Problem(f"{_PAGE_PRICES}: a table outside this section also has the column "
                           f"{_PAGE_COLUMNS['input']!r}: {header!r}")
@@ -134,6 +137,18 @@ def _tables(lines: list[str]) -> list[list[str]]:
     return [block for block in blocks if any("|" in line for line in block)]
 
 
+def _headers(lines: list[str]) -> list[str]:
+    """Every line that could be the header of a table: the first of each in `_tables`, and any above a line of dashes.
+
+    A table can start right below another one, a heading or a sentence, so the first is not enough.
+    """
+    found = [next(line for line in table if "|" in line) for table in _tables(lines)]
+    for line, below in zip(lines, lines[1:]):
+        if "|" in line and "-" in below and not below.strip("|:-> \t\r"):
+            found.append(line.strip())
+    return found
+
+
 def _cells(line: str) -> list[str]:
     """What is between the "|"s of a line, without footnote marks."""
     return [_MARKS.sub("", " ".join(cell.split())) for cell in line.split("|")]
@@ -147,6 +162,8 @@ def _model(heading: str, cell: str) -> tuple[str, str, Decimal]:
     name = " ".join(name.split())
     if not _NAME.fullmatch(name):
         raise Problem(f"{heading}: {cell!r} is not the name of one Claude model")
+    if _TIMED.search(cell):
+        raise Problem(f"{heading}: {cell!r} says when its price starts or ends, which this can't read")
     limits = _PROMPTS.findall(cell)
     if len(limits) > 1 or not limits and re.search("prompt|token", cell, re.IGNORECASE):
         raise Problem(f"{heading}: {cell!r} does not say in known words which prompts it is for")
@@ -178,6 +195,8 @@ def _joined(model_id: str, rows: dict[str, tuple[Decimal, dict]]) -> dict:
 
 def _listed(row: dict) -> dict:
     """The price entry in a row of LiteLLM's list."""
+    if any(_LISTED_OTHER.search(field) and not _LISTED_LONG.fullmatch(field) for field in row):
+        raise Problem("a long-prompt price is written in a way that is not known")
     entry = _per_million(row)
     limits = {field[1] for field in map(_LISTED_LONG.fullmatch, row) if field}
     if len(limits) > 1:

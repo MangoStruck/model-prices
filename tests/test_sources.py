@@ -193,6 +193,17 @@ class Official(unittest.TestCase):
             with self.subTest(between="other tables", empty=empty):
                 self.refused(page, PRICES, "Base input tokens")
 
+    def test_a_second_price_table_is_found_wherever_its_line_of_dashes_is(self):
+        tools = "| Tool | Tokens |\n| - | - |\n| Bash | 325 |\n"
+        for above in (tools, f"{tools}## Smaller models\n", "Input | output, by model:\n", f"Tools:\n{tools}Models:\n"):
+            for dashes in ("| :- | :- | :- | :- | :- | :- |", "-|-|-|-|-|-", "  | --- | :-: | -: | - | - | - |  "):
+                text = f"{above}{PRICES_HEAD}\n{dashes}"
+                for text in (text, "> " + text.replace("\n", "\n> ")):
+                    with self.subTest(text=text):
+                        self.refused(f"{PAGE}\n## Tools\n\n{text}\n", PRICES, "Base input tokens")
+        without = f"{PAGE}\n## Smaller models\n\n{PRICES_HEAD}\n{row('Claude Haiku 4.5')}"
+        self.refused(without, PRICES, "Base input tokens")
+
     def test_a_second_price_table_is_known_by_its_base_input_column(self):
         for head in ("| Model | Base input tokens | Output tokens |", "| Base input tokens | Model |",
                      "| Model |  Base  input tokens<sup>1</sup> |", "Model | Base input tokens",
@@ -240,7 +251,7 @@ class Official(unittest.TestCase):
 
     def test_the_same_model_twice_stops_the_run(self):
         self.refused(edited((OPUS, OPUS * 2)), "Claude Opus 5.6")
-        self.refused(edited((OPUS, OPUS + OPUS.replace("5.6", "5.6 (from January 31)"))), "Claude Opus 5.6")
+        self.refused(edited((OPUS, OPUS + OPUS.replace("5.6", "5.6 (limited)"))), "Claude Opus 5.6", "twice")
         self.refused(edited((FAST_OPUS, FAST_OPUS * 2)), "Claude Opus 5.6")
         self.refused(edited((UP_TO, "Claude Haiku 5.5")), "claude-haiku-5-5")
         self.refused(edited((OVER, UP_TO.replace("100,000", "200,000"))), "Claude Haiku 5.5")
@@ -252,6 +263,21 @@ class Official(unittest.TestCase):
                      "Claude Opüs 5.6", "Claude " + "Opus " * 20):
             with self.subTest(name=name):
                 self.refused(edited((OPUS, OPUS.replace("Claude Opus 5.6", name))), PRICES)
+
+    def test_a_note_that_says_when_a_price_starts_or_ends_stops_the_run(self):
+        """Its price would otherwise be proposed from today."""
+        for note in ("from February 1", "From 2027-02-01", "through January 31", "Until the end of the year",
+                     "starting next week", "introductory price, ends May 1", "new on 1 Sept. 2027", "DECEMBER only",
+                     "[new price](https://example.com/a) (from March 3)", "limited (until June) availability"):
+            for line in (OPUS, FAST_OPUS):
+                page = edited((line, line.replace("5.6", f"5.6 ({note})")))
+                with self.subTest(note=note, line=line):
+                    self.refused(page, "Claude Opus 5.6", "starts or ends")
+
+    def test_a_note_with_only_part_of_such_a_word_is_read(self):
+        for note in ("AWS Marketplace only", "may be limited", "restarting", "Decommissioned", "throughput limits"):
+            with self.subTest(note=note):
+                self.assertEqual(official(edited((OPUS, OPUS.replace("5.6", f"5.6 ({note})")))), ON_THE_PAGE)
 
     def test_a_price_not_written_as_dollars_stops_the_run(self):
         for price in ("4 / MTok", "€4 / MTok", "$4", "$4 / KTok", "$4/MTok", "$4 / MTok / month", "$-4 / MTok",
@@ -361,6 +387,15 @@ class LiteLLM(unittest.TestCase):
     def test_batch_prices_are_not_long_prompt_prices(self):
         batches = {f"{name}_batches": price for name, price in ABOVE_100K.items()}
         self.assertEqual(self.read(**{"claude-a": PER_TOKEN | batches}), {"claude-a": entry("4 5 8 0.2 20")})
+
+    def test_a_long_prompt_price_in_an_unknown_form_only_costs_its_own_row(self):
+        """The row confirms nothing. Without this it would confirm the model as one that has no long-prompt price."""
+        for field in ("tiered_pricing", "input_cost_per_token_above_1m_tokens", "output_cost_per_token_above_9_tokens",
+                      "output_cost_per_token_above_200k_tokens_priority", "input_cost_per_image_above_128k_tokens",
+                      "cache_creation_input_token_cost_above_12hr_above_100k_tokens", "input_cost_above_100k_tokens"):
+            for known in ({}, ABOVE_100K):
+                with self.subTest(field=field, known=known):
+                    self.assertEqual(self.read(**{"claude-a": PER_TOKEN | known | {field: 8e-06}}), {})
 
     def test_fast_mode_is_read(self):
         found = self.read(**{"claude-a": PER_TOKEN | {"provider_specific_entry": {"us": 1.1, "fast": 2.0}}})
