@@ -1,11 +1,14 @@
-"""The scheduled workflow, read as text: what starts it, what each job may do, and what reaches a shell."""
+"""The workflows, read as text. Of the scheduled one: what starts it, what each job may do, and what reaches a shell.
+Of the tests: their order, and that one failure does not hide the next."""
 
 import itertools
 import re
 import unittest
 from pathlib import Path
 
-TEXT = (Path(__file__).resolve().parent.parent / ".github/workflows/prices.yml").read_text()
+FOLDER = Path(__file__).resolve().parent.parent / ".github/workflows"
+TEXT = (FOLDER / "prices.yml").read_text()
+TESTS = (FOLDER / "tests.yml").read_text()
 
 
 def blocks(text, indent):
@@ -99,6 +102,23 @@ class Workflow(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"\$\{\{.*?\}\}", TEXT)), [
             "${{ github.token }}", "${{ needs.check.outputs.plan }}", "${{ steps.check.outputs.plan }}"])
         self.assertIn("PLAN: ${{ needs.check.outputs.plan }}", JOBS["publish"])
+
+
+class Tests(unittest.TestCase):
+    def test_the_date_to_set_is_said_before_a_unit_test_can_stop_the_run(self):
+        """A deleted or dated back price file breaks unit tests too, and what they say about it helps nobody."""
+        job = blocks("\n".join(blocks(TESTS, 0)["jobs"].splitlines()[1:]), 2)["tests"]
+        checkout, *steps = re.split(r"(?m)^ {6}- ", blocks(job, 4)["steps"])[1:]
+        self.assertTrue(checkout.startswith("uses: actions/checkout@"))
+        steps = [blocks(" " * 8 + step, 8) for step in steps]
+        always = "${{ !cancelled() }}\n"  # Without it, a step is skipped once an earlier one has failed.
+        self.assertEqual([(step["name"], step.get("if")) for step in steps], [
+            ("Build the site\n", None),
+            ("No date goes back and no model is removed\n", always),
+            ("Unit tests\n", always),
+        ])
+        self.assertEqual([re.search(r"python3 .*?(\w+\.py|unittest)", command)[1] for command in commands(TESTS)],
+                         ["build.py", "follows.py", "unittest"])
 
 
 if __name__ == "__main__":

@@ -76,7 +76,8 @@ class Follows(unittest.TestCase):
 
     def model(self, model_id, revised, output="20"):
         (self.repo / f"prices/{model_id}.json").write_text(
-            f'{{"revised": "{revised}", "prices": [{{"input": 4, "output": {output}}}]}}')
+            f'{{"revised": "{revised}", "prices": [{{"input": 4, "cacheWrite5m": 5, "cacheWrite1h": 8, '
+            f'"cacheRead": 0.2, "output": {output}}}]}}')
 
     def save(self, day=None):
         """Commits everything, now or at noon UTC on `day`."""
@@ -101,7 +102,7 @@ class Follows(unittest.TestCase):
             self.assertIn(word, done.stderr)
 
     def test_a_price_put_back_as_it_was_needs_a_new_date(self):
-        self.model("claude-b", "2026-12-25", output="2000")
+        self.model("claude-b", "2026-12-25", output="200")
         wrong = self.save()
         self.model("claude-b", "2026-12-24")
         self.save()
@@ -179,30 +180,57 @@ class Follows(unittest.TestCase):
         self.save()
         self.accepted(merged_anyway)
 
-    def test_deleting_a_file_that_was_never_published_is_refused_only_once(self):
-        (self.repo / "prices/claude-c.json").write_text("{")
-        broken = self.save()
-        (self.repo / "prices/claude-c.json").unlink()
-        merged_anyway = self.save()
-        self.refused(broken, "prices/claude-c.json")
-        (self.repo / "README.md").write_text("unrelated")
-        self.save()
-        self.accepted(merged_anyway)
+    def test_a_file_the_build_never_took_can_be_deleted(self):
+        """The newest date is on it, and still asks for nothing: no Mac has ever seen it."""
+        path = self.repo / "prices/claude-c.json"
+        for unpublished in ("{", '{"revised": "2026-12-25"}', '{"revised": "2026-12-25", "prices": []}'):
+            with self.subTest(unpublished=unpublished):
+                path.write_text(unpublished)
+                broken = self.save()
+                path.unlink()
+                deleted = self.save()
+                self.accepted(broken)
+                self.save()
+                self.accepted(deleted)
 
-    def test_a_date_counts_from_the_day_the_build_would_take_it(self):
+    def test_a_file_the_build_took_once_cannot_be_deleted_even_after_it_broke(self):
+        (self.repo / "prices/claude-b.json").write_text("{")
+        broken = self.save()
+        (self.repo / "prices/claude-b.json").unlink()
+        self.save()
+        self.refused(broken, "prices/claude-b.json", "2026-12-24")
+
+    def test_a_date_counts_until_the_day_its_commit_was_replaced(self):
+        """A date 3 days ahead is refused on the day of its commit. The same commit can be built again a day later."""
+        day = datetime.now(timezone.utc).date() - timedelta(days=9)
+        for replaced_after, counts in ((0, False), (1, True), (5, True)):
+            with self.subTest(replaced_after=replaced_after):
+                self.git("checkout", "-q", "--detach", self.first)
+                (self.repo / "prices").mkdir()
+                self.model("claude-b", day + timedelta(days=3))
+                self.save(day)
+                self.model("claude-b", day)
+                dated_back = self.save(day + timedelta(days=replaced_after))
+                self.save()
+                if counts:
+                    self.refused(dated_back, "prices/claude-b.json", str(day + timedelta(days=3)))
+                else:
+                    self.accepted(dated_back)
+
+    def test_the_newest_commit_can_still_be_built_today(self):
         today = datetime.now(timezone.utc).date()
         early = today + timedelta(days=1)
         self.model("claude-b", early)
-        refused_then = self.save(today - timedelta(days=10))
+        newest = self.save(today - timedelta(days=10))
         self.model("claude-b", "2026-12-24")
         self.save()
-        self.accepted(refused_then)
-        self.git("checkout", "-q", refused_then)
-        (self.repo / "README.md").write_text("unrelated, but it builds the site again")
-        published = self.save()
-        self.model("claude-b", "2026-12-24")
+        self.refused(newest, "prices/claude-b.json", str(early))
+
+    def test_a_commit_from_a_slow_clock_does_not_hide_the_date_before_it(self):
+        self.model("claude-b", "2026-12-02")
+        dated_back = self.save("2020-01-01")
         self.save()
-        self.refused(published, "prices/claude-b.json", str(early))
+        self.refused(dated_back, "prices/claude-b.json", "2026-12-24")
 
     def test_a_commit_from_a_wrong_clock_holds_nothing_back(self):
         self.model("claude-b", "2062-12-25")

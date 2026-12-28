@@ -16,15 +16,15 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # follows.py reads the whole history.
 
-      - name: Unit tests
-        run: python3 -m unittest discover -s tests
-
+      # The first two say what is wrong with a price file and which date to set, so the unit tests come last. Each step
+      # reports even when one before it failed.
       - name: Build the site
         run: python3 build.py --out out
 
       # A branch is compared with the commit it left main at, so one older than the newest price still passes.
       # This is what turns GitHub's Revert button red before anyone merges it.
       - name: No date goes back and no model is removed
+        if: ${{ !cancelled() }}
         run: |
           if [ "$GITHUB_REF" = "refs/heads/main" ]; then
             base=$(git rev-parse --verify "HEAD^1")
@@ -32,3 +32,7 @@ jobs:
             base=$(git merge-base origin/main HEAD)
           fi
           python3 follows.py --base "$base"
+
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s tests

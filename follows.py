@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
-from pricelib.rules import MODEL_ID, Problem, check_follows, check_recent, parse_json
+from pricelib.rules import MODEL_ID, Problem, check_follows, check_model, parse_json
 
 ROOT = Path(__file__).resolve().parent
 
@@ -44,36 +44,40 @@ def model_files(commit: str) -> dict[str, str]:
 
 
 @lru_cache(maxsize=None)
-def revised_in(model_id: str, file: str) -> object:
-    """The `revised` a git object holds, as written. Most commits share most files, so each is read once."""
-    return parse_json(git("show", file), f"prices/{model_id}.json").get("revised")
+def model_in(model_id: str, file: str) -> dict:
+    """The model file a git object holds, as written. Most commits share most files, so each is read once."""
+    return parse_json(git("show", file), f"prices/{model_id}.json")
 
 
 def dates_before(base: str, today: date) -> dict[str, str]:
-    """The newest date each model was published with, up to `base`. "" when a file in `base` never was.
+    """The newest date of each model file up to `base` that passed the rules, and so may have reached a Mac.
 
     Looking at `base` alone is not enough. Macs keep the newest file they took, so a file that was then broken,
     dated back or deleted must not hide the date before it. First parents only: on `main`, those are the commits the
-    site was built from. A date counts if the build would have taken it on the day of that commit. One it refused
-    never reached a Mac, and a mistyped year must not block its own correction.
+    site was built from. A file the build refused reached nobody. So a mistyped year does not block its own
+    correction, and a model whose file never passed is left out and may be deleted.
+
+    A commit can be built again until the next one replaces it, and `base` still can be today. So its files are judged
+    by that day, or by its own when a wrong clock makes that the later one.
     """
-    dates = dict.fromkeys(model_files(base), "")
-    for row in git("rev-list", "--first-parent", "--timestamp", base).decode().splitlines():
+    dates, replaced = {}, today
+    for row in git("rev-list", "--first-parent", "--timestamp", base).decode().splitlines():  # Newest first.
         seconds, commit = row.split()
-        day = min(datetime.fromtimestamp(int(seconds), timezone.utc).date(), today)
+        made = datetime.fromtimestamp(int(seconds), timezone.utc).date()
         for model_id, file in model_files(commit).items():
             try:
-                revised = revised_in(model_id, file)
-                check_recent(f"prices/{model_id}.json", "revised", revised, day)
+                doc = model_in(model_id, file)
+                check_model(model_id, doc, min(max(made, replaced), today))
             except Problem:
                 continue
-            dates[model_id] = max(dates.get(model_id, ""), revised)
+            dates[model_id] = max(dates.get(model_id, ""), doc["revised"])
+        replaced = made
     return dates
 
 
 def dates_after(commit: str) -> dict[str, str]:
     """Each model's `revised` as written. `check_follows` refuses one it cannot read."""
-    return {model_id: revised_in(model_id, file) for model_id, file in model_files(commit).items()}
+    return {model_id: model_in(model_id, file).get("revised") for model_id, file in model_files(commit).items()}
 
 
 def main() -> int:
