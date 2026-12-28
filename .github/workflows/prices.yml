@@ -1,0 +1,62 @@
+# Keeps the prices current. Only its schedule starts it, or someone with write access. Nothing a stranger does.
+name: prices
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: prices
+  cancel-in-progress: false
+
+# Every job reads main as it is now. A run started again later would otherwise read the commit it first ran on.
+jobs:
+  # Reads the internet, so it can't write. All that leaves it is one line of JSON.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.check.outputs.plan }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+      - id: check
+        run: python3 check.py
+
+  # Can write, so it trusts nothing in that line. The only job that keeps the token.
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0 # The dates published before are in the history, and the open changes in the branches.
+      - run: python3 publish.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.check.outputs.plan }}
+
+  # Only looks, and never waits for the others: a failure above must not hide one here.
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+      - run: python3 live.py

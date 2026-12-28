@@ -23,6 +23,14 @@ class Problem(Exception):
     """A refusal. The message names the file and the field."""
 
 
+def one_line(message: object) -> str:
+    """A message as one short line for a job's log, which GitHub can't take for a command.
+
+    GitHub runs a line that starts with "::", and one that has "##[" anywhere.
+    """
+    return " ".join(str(message).split())[:2000].replace("::", ": :").replace("##[", "# #[")
+
+
 def check_model(model_id: str, doc: dict, today: date) -> None:
     """Refuses a model's file, `{"revised": day, "prices": [entry, ...]}`, unless every rule holds."""
     if not (isinstance(model_id, str) and MODEL_ID.fullmatch(model_id)):

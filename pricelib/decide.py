@@ -4,7 +4,7 @@ Only a new model that both sources agree on may be published without the owner. 
 """
 
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 
 from pricelib.rules import dumps
 
@@ -39,6 +39,14 @@ def branch(model_id: str, published: list[dict], entry: dict) -> str:
     """
     change = dumps({"prices": [*published, _without(entry, "from")]})
     return f"price/{model_id}-{hashlib.sha256(change.encode()).hexdigest()[:8]}"
+
+
+def check_due(checked: str, today: date) -> bool:
+    """Whether the date the list was last confirmed is over 7 days old.
+
+    That weekly commit must happen: GitHub switches off a schedule after 60 days without one.
+    """
+    return today - date.fromisoformat(checked) > timedelta(days=7)
 
 
 def _agree(entry: dict, second: dict) -> bool:
