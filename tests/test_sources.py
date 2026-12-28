@@ -90,7 +90,8 @@ class Official(unittest.TestCase):
                 "| Claude Opus 5.6 | $2 / MTok | $10 / MTok |\n"
         page = f"---\ntitle: Pricing\n---\n\n| Tool | Tokens |\n| --- | --- |\n| Bash | 325 |\n\n{PAGE}\n" \
                f"*<sup>1 A footnote with $5 / MTok in it.</sup>*\n\n{batch}"
-        page = edited((FAST, f"* **MTok:** Million tokens.\n\n## Cloud pricing\n\n{batch}\n{FAST}"), page=page)
+        legend = "* **MTok:** Million tokens. $5 / MTok is $5 for every million tokens."
+        page = edited((FAST, f"{legend}\n\n## Cloud pricing\n\n{batch}\n{FAST}"), page=page)
         self.assertEqual(official(page), ON_THE_PAGE)
         self.assertEqual(official(page.replace("\n", "\r\n")), ON_THE_PAGE)
         self.assertEqual(official(page.replace("\n", " \n  ")), ON_THE_PAGE)
@@ -109,12 +110,11 @@ class Official(unittest.TestCase):
 
     def test_a_renamed_missing_or_repeated_heading_stops_the_run(self):
         for heading in (PRICES, FAST):
-            for new in (heading.replace("pricing", "prices"), f"#{heading}", heading.lower()):
+            for new in (heading.replace("pricing", "prices"), f"#{heading}", heading.lower(), ""):
                 with self.subTest(heading=heading, new=new):
-                    self.refused(edited((heading, new)), heading)
-            with self.subTest(heading=heading):
-                self.refused(edited((heading, "")))
-                self.refused(f"{PAGE}\n{heading}\n", heading)
+                    self.refused(edited((heading, new)), heading, "not 0 times")
+            with self.subTest(heading=heading, new="twice"):
+                self.refused(f"{PAGE}\n{heading}\n", heading, "not 2 times")
 
     def test_a_changed_column_stops_the_run(self):
         for heading, head in ((PRICES, PRICES_HEAD), (FAST, FAST_HEAD)):
@@ -136,7 +136,7 @@ class Official(unittest.TestCase):
         self.refused(f"{prices}{FAST}{fast_only_head}", FAST)
         self.refused(f"{PRICES}\n\nSee below.\n\n{FAST}{fast}", PRICES)
         self.refused(f"{prices}{FAST}\n", FAST)
-        self.refused("", PRICES)
+        self.refused("", FAST, "not 0 times")
 
     def test_a_table_without_its_line_of_dashes_stops_the_run(self):
         self.refused(edited(("| ----- | ----- | ----- |\n", "")), FAST)
@@ -156,6 +156,61 @@ class Official(unittest.TestCase):
         for apart in (f"\n{haiku}", f"\nOlder models:\n{haiku}", "\n" + haiku.strip("| \n") + "\n"):
             with self.subTest(apart=apart):
                 self.refused(edited((haiku, apart)), PRICES)
+
+    def refused_in_both(self, text):
+        """The page is refused with `text` at the end of either section, and the message names that section."""
+        for heading, page in ((PRICES, edited((FAST, f"{text}\n{FAST}"))), (FAST, f"{PAGE}\n{text}")):
+            with self.subTest(heading=heading, text=text):
+                self.refused(page, heading)
+
+    def test_a_table_under_a_smaller_heading_stops_the_run(self):
+        haiku, opus = row("Claude Haiku 4.5"), "| Claude Opus 5 | $10 USD / MTok | $50 USD / MTok |\n"
+        prices_dashes, fast_dashes = "| :- | :- | :- | :- | :- | :- |\n", "| - | - | - |\n"
+        for level in ("###", "####", "######"):
+            moved = f"\n{level} Smaller models\n\n{PRICES_HEAD}\n{prices_dashes}{haiku.replace('$1 ', '$2 ')}"
+            with self.subTest(level=level):
+                self.refused(edited((haiku, moved)), PRICES, "one table")
+        for level in ("####", "######"):
+            moved = f"\n{level} Research preview\n\n{FAST_HEAD}\n{fast_dashes}{opus.replace('$10', '$15')}"
+            with self.subTest(level=level):
+                self.refused(edited((opus, moved)), FAST, "one table")
+
+    def test_a_price_table_after_the_fast_mode_section_stops_the_run(self):
+        """Fast mode is a smaller heading than the prices, so it may sit in the middle of their section."""
+        self.refused(f"{PAGE}\n### Smaller models\n\n{PRICES_HEAD}\n", PRICES, "one table")
+
+    def test_a_section_ends_at_the_next_heading_that_is_not_smaller(self):
+        for level in ("#", "##"):
+            with self.subTest(heading=PRICES, level=level):
+                self.assertEqual(official(edited((FAST, f"{level} Cloud pricing\n\n{OPUS}\n{FAST}"))), ON_THE_PAGE)
+        page = edited((FAST, f"## Features\n\n{FAST}"))
+        for level in ("#", "##", "###"):
+            with self.subTest(heading=FAST, level=level):
+                self.assertEqual(official(f"{page}\n{level} Batch processing\n\n{OPUS}"), ON_THE_PAGE)
+
+    def test_a_smaller_heading_without_a_price_is_read(self):
+        page = edited((FAST, f"### About prices\n\nPrices are in USD.\n\n{FAST}\n\n#### Platforms\n\nAll of them."))
+        self.assertEqual(official(page), ON_THE_PAGE)
+
+    def test_html_or_code_in_a_section_stops_the_run(self):
+        self.refused_in_both("<table><tr><td>Claude Haiku 6</td><td>Free</td></tr></table>\n")
+        self.refused_in_both("  <table class=\"prices\">\n<tr>\n<td>Claude Haiku 6</td>\n</tr>\n</table>\n")
+        self.refused_in_both("Older models: <PriceTable model=\"claude-haiku-4\" />\n")
+        # A line that looks like the next heading, but is not one, must not hide what comes after it.
+        for start, end in (("<!--", "-->"), ("```", "```"), ("~~~", "~~~")):
+            self.refused_in_both(f"{start}\n# Old prices\n{end}\n\n{OPUS}")
+        for line in ("    # Old prices", "See below.\u2028# Old prices", "See below.\x0c# Old prices"):
+            self.refused_in_both(f"{line}\n\n{OPUS}")
+
+    def test_notes_of_the_kind_the_page_uses_are_read(self):
+        note = "<Note>\nPrices are in USD.\n</Note>\n\n<Tip>Save with caching.</Tip>\n"
+        self.assertEqual(official(edited((FAST, f"{note}\n{FAST}\n\n{note}"))), ON_THE_PAGE)
+        self.refused_in_both(f"<Note>\n{OPUS}</Note>\n")
+
+    def test_a_price_outside_the_table_stops_the_run(self):
+        self.refused_in_both("* Claude Haiku 6: $1 / MTok in, $5 / MTok out\n")
+        self.refused_in_both("Claude Haiku 6 costs $1 per million input tokens.\n")
+        self.refused_in_both("#### Claude Haiku 6\n\n* **Input:** $1 / MTok\n* **Output:** $5 / MTok\n")
 
     def test_the_same_model_twice_stops_the_run(self):
         self.refused(edited((OPUS, OPUS * 2)), "Claude Opus 5.6")
