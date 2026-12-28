@@ -63,7 +63,8 @@ def check_recent(file: str, field: str, value: object, today: date) -> None:
 def check_follows(before: dict[str, str], after: dict[str, str]) -> None:
     """Refuses a change that Macs holding the older file would not take. Both map a model id to its `revised`.
 
-    An unreadable date in `before` holds nothing back: the build refused it, so it was never published.
+    `before` holds what was published. Anything there that is not a date, such as "", holds nothing back, so a caller
+    that finds an unreadable date must first look for the one published before it, as `follows.py` does.
     """
     for model_id, revised in after.items():
         _check_day(f"prices/{model_id}.json", "revised", revised)

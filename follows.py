@@ -2,13 +2,14 @@
 
 A Mac refuses a price file dated before the one it holds. So undoing a price with GitHub's Revert button, which
 brings the old date back, would leave every Mac on the wrong price. This fails first and says which date to set.
-Both commits are read through git, so nothing is checked out.
+Everything is read through git, so nothing is checked out. It needs the whole history, not a shallow clone.
 """
 
 import argparse
 import subprocess
 import sys
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from pricelib.rules import MODEL_ID, Problem, check_follows, check_recent, parse_json
@@ -31,33 +32,48 @@ def resolve(base: str) -> str:
         raise Problem(f"--base: {base!r} is not a commit here") from None
 
 
-def model_files(commit: str) -> dict[str, bytes]:
-    """Each model file in a commit, by model id. Empty when the commit has no `prices/` folder."""
+def model_files(commit: str) -> dict[str, str]:
+    """The git object of each model file in a commit, by model id. Empty when it has no `prices/` folder."""
     found = {}
-    for path in git("ls-tree", "-z", "--name-only", commit, "prices/").decode(errors="replace").split("\0"):
+    for row in git("ls-tree", "-z", commit, "prices/").decode(errors="replace").split("\0")[:-1]:
+        details, path = row.split("\t", 1)
         model_id = path.removeprefix("prices/").removesuffix(".json")
         if path == f"prices/{model_id}.json" and MODEL_ID.fullmatch(model_id):
-            found[model_id] = git("show", f"{commit}:{path}")
+            found[model_id] = details.split()[2]
     return found
 
 
-def dates_before(commit: str, today: date) -> dict[str, str]:
-    """Each model's `revised`, or "" for a date the build refuses. That one was never published."""
-    dates = {}
-    for model_id, data in model_files(commit).items():
-        file = f"prices/{model_id}.json"
-        try:
-            dates[model_id] = parse_json(data, file).get("revised")
-            check_recent(file, "revised", dates[model_id], today)
-        except Problem:
-            dates[model_id] = ""
+@lru_cache(maxsize=None)
+def revised_in(model_id: str, file: str) -> object:
+    """The `revised` a git object holds, as written. Most commits share most files, so each is read once."""
+    return parse_json(git("show", file), f"prices/{model_id}.json").get("revised")
+
+
+def dates_before(base: str, today: date) -> dict[str, str]:
+    """The newest date each model was published with, up to `base`. "" when a file in `base` never was.
+
+    Looking at `base` alone is not enough. Macs keep the newest file they took, so a file that was then broken,
+    dated back or deleted must not hide the date before it. First parents only: on `main`, those are the commits the
+    site was built from. A date counts if the build would have taken it on the day of that commit. One it refused
+    never reached a Mac, and a mistyped year must not block its own correction.
+    """
+    dates = dict.fromkeys(model_files(base), "")
+    for row in git("rev-list", "--first-parent", "--timestamp", base).decode().splitlines():
+        seconds, commit = row.split()
+        day = min(datetime.fromtimestamp(int(seconds), timezone.utc).date(), today)
+        for model_id, file in model_files(commit).items():
+            try:
+                revised = revised_in(model_id, file)
+                check_recent(f"prices/{model_id}.json", "revised", revised, day)
+            except Problem:
+                continue
+            dates[model_id] = max(dates.get(model_id, ""), revised)
     return dates
 
 
 def dates_after(commit: str) -> dict[str, str]:
     """Each model's `revised` as written. `check_follows` refuses one it cannot read."""
-    return {model_id: parse_json(data, f"prices/{model_id}.json").get("revised")
-            for model_id, data in model_files(commit).items()}
+    return {model_id: revised_in(model_id, file) for model_id, file in model_files(commit).items()}
 
 
 def main() -> int:

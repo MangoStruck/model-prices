@@ -64,13 +64,13 @@ class Follows(unittest.TestCase):
             self.model(model_id, revised)
         self.base = self.save()
 
-    def git(self, *words):
+    def git(self, *words, **settings):
         """Runs git without this Mac's settings, such as signing."""
         env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")} | {
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-        }
+        } | settings
         return subprocess.run(["git", *words], cwd=self.repo, env=env, check=True, capture_output=True,
                               text=True).stdout.strip()
 
@@ -78,9 +78,11 @@ class Follows(unittest.TestCase):
         (self.repo / f"prices/{model_id}.json").write_text(
             f'{{"revised": "{revised}", "prices": [{{"input": 4, "output": {output}}}]}}')
 
-    def save(self):
+    def save(self, day=None):
+        """Commits everything, now or at noon UTC on `day`."""
         self.git("add", "--all")
-        self.git("commit", "-q", "--allow-empty", "-m", "test")
+        self.git("commit", "-q", "--allow-empty", "-m", "test",
+                 **({"GIT_COMMITTER_DATE": f"{day}T12:00:00+0000"} if day else {}))
         return self.git("rev-parse", "HEAD")
 
     def follows(self, base):
@@ -138,6 +140,89 @@ class Follows(unittest.TestCase):
                 self.model("claude-b", "2026-12-24")
                 self.save()
                 self.accepted(wrong)
+
+    def test_a_refused_file_does_not_hide_the_date_published_before_it(self):
+        """Every Mac holds the file of 2026-12-24, so a correction dated before it would never arrive."""
+        mistyped, unclosed = '{"revised": "2062-12-25", "prices": []}', '{"revised": "2026-12-25", "prices": []'
+        for mistakes in ([mistyped], [unclosed], [mistyped, unclosed]):
+            with self.subTest(mistakes=mistakes):
+                for mistake in mistakes:
+                    (self.repo / "prices/claude-b.json").write_text(mistake)
+                    wrong = self.save()
+                self.model("claude-b", "2026-12-02")
+                self.save()
+                self.refused(wrong, "prices/claude-b.json", "2026-12-24")
+                self.model("claude-b", "2026-12-24")
+                self.save()
+                self.accepted(wrong)
+
+    def test_a_date_that_went_back_is_refused_until_it_is_made_good(self):
+        self.model("claude-b", "2026-12-02")
+        merged_anyway = self.save()
+        self.model("claude-b", "2026-12-03")
+        self.save()
+        self.refused(merged_anyway, "prices/claude-b.json", "2026-12-24")
+        self.model("claude-b", "2026-12-24")
+        self.save()
+        self.accepted(merged_anyway)
+
+    def test_a_deleted_model_is_refused_until_it_is_back(self):
+        (self.repo / "prices/claude-b.json").unlink()
+        merged_anyway = self.save()
+        (self.repo / "README.md").write_text("unrelated")
+        self.save()
+        self.refused(merged_anyway, "prices/claude-b.json", "2026-12-24")
+        self.model("claude-b", "2026-12-02")
+        self.save()
+        self.refused(merged_anyway, "prices/claude-b.json", "2026-12-24")
+        self.model("claude-b", "2026-12-24")
+        self.save()
+        self.accepted(merged_anyway)
+
+    def test_deleting_a_file_that_was_never_published_is_refused_only_once(self):
+        (self.repo / "prices/claude-c.json").write_text("{")
+        broken = self.save()
+        (self.repo / "prices/claude-c.json").unlink()
+        merged_anyway = self.save()
+        self.refused(broken, "prices/claude-c.json")
+        (self.repo / "README.md").write_text("unrelated")
+        self.save()
+        self.accepted(merged_anyway)
+
+    def test_a_date_counts_from_the_day_the_build_would_take_it(self):
+        today = datetime.now(timezone.utc).date()
+        early = today + timedelta(days=1)
+        self.model("claude-b", early)
+        refused_then = self.save(today - timedelta(days=10))
+        self.model("claude-b", "2026-12-24")
+        self.save()
+        self.accepted(refused_then)
+        self.git("checkout", "-q", refused_then)
+        (self.repo / "README.md").write_text("unrelated, but it builds the site again")
+        published = self.save()
+        self.model("claude-b", "2026-12-24")
+        self.save()
+        self.refused(published, "prices/claude-b.json", str(early))
+
+    def test_a_commit_from_a_wrong_clock_holds_nothing_back(self):
+        self.model("claude-b", "2062-12-25")
+        wrong = self.save("2062-12-25")
+        self.model("claude-b", "2026-12-24")
+        self.save()
+        self.accepted(wrong)
+
+    def test_a_date_that_never_reached_main_holds_nothing_back(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.model("claude-b", "2026-12-25")
+        self.save()
+        self.model("claude-b", "2026-12-24", output="30")
+        self.save()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "test", "work")
+        merged = self.git("rev-parse", "HEAD")
+        (self.repo / "README.md").write_text("unrelated")
+        self.save()
+        self.accepted(merged)
 
     def test_a_misnamed_file_can_be_removed(self):
         self.model("claude-Opus", "2026-12-25")
