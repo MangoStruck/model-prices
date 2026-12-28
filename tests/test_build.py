@@ -22,7 +22,9 @@ class Build(unittest.TestCase):
         self.out = self.repo / "out"
 
     def build(self, out="out", before=None):
-        return subprocess.run([sys.executable, "build.py", "--out", out], cwd=self.repo, capture_output=True,
+        """-B stops Python caching bytecode. Before 3.12.8 it keeps a cache file that a size limit cut short, and the
+        next run dies reading it."""
+        return subprocess.run([sys.executable, "-B", "build.py", "--out", out], cwd=self.repo, capture_output=True,
                               text=True, preexec_fn=before)
 
     def built(self):
