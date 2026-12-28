@@ -179,6 +179,32 @@ class Official(unittest.TestCase):
         """Fast mode is a smaller heading than the prices, so it may sit in the middle of their section."""
         self.refused(f"{PAGE}\n### Smaller models\n\n{PRICES_HEAD}\n", PRICES, "one table")
 
+    def test_a_second_price_table_anywhere_on_the_page_stops_the_run(self):
+        haiku = row("Claude Haiku 4.5")
+        table = f"{PRICES_HEAD}\n| :- | :- | :- | :- | :- | :- |\n{haiku.replace('$1 ', '$2 ')}"
+        for level in ("#", "##"):
+            other = f"{level} Smaller models\n\n{table}"
+            for page in (edited((haiku, f"\n{other}")), f"{PAGE}\n{other}", f"{other}\n{PAGE}", f"{table}\n{PAGE}"):
+                with self.subTest(page=page):
+                    self.refused(page, PRICES, "Base input tokens")
+        tools = "| Tool | Tokens |\n| - | - |\n| Bash | 325 |\n"
+        for empty in ("", "  "):
+            page = f"{PAGE}\n## Tools\n\n{tools}{empty}\n{table}{empty}\n{tools}"
+            with self.subTest(between="other tables", empty=empty):
+                self.refused(page, PRICES, "Base input tokens")
+
+    def test_a_second_price_table_is_known_by_its_base_input_column(self):
+        for head in ("| Model | Base input tokens | Output tokens |", "| Base input tokens | Model |",
+                     "| Model |  Base  input tokens<sup>1</sup> |", "Model | Base input tokens",
+                     "Older models:\n| Model | Base input tokens |", "> | Model | Base input tokens |"):
+            with self.subTest(head=head):
+                self.refused(f"{PAGE}\n## Smaller models\n\n{head}\n| - | - |\n", PRICES, "Base input tokens")
+
+    def test_the_words_base_input_tokens_outside_a_header_are_ignored(self):
+        words = "* **Base input tokens:** What a prompt costs.\n\n| Term | Meaning |\n| - | - |\n" \
+                "| Base input tokens | What a prompt costs |\n"
+        self.assertEqual(official(f"{words}\n{PAGE}\n## Terms\n\n{words}"), ON_THE_PAGE)
+
     def test_a_section_ends_at_the_next_heading_that_is_not_smaller(self):
         for level in ("#", "##"):
             with self.subTest(heading=PRICES, level=level):

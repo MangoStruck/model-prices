@@ -36,6 +36,12 @@ def official(markdown: str) -> dict[str, dict]:
     lines = markdown.split("\n")  # Not splitlines(), which also breaks lines at characters Markdown does not.
     fast_section = _section(lines, _PAGE_FAST)  # Taken out first, in case it is inside the other section.
     prices_section = _section(lines, _PAGE_PRICES)
+    # Models could move to a table of their own. The fast mode table's column names are too common to look for.
+    for table in _tables(lines):
+        header = next(line for line in table if "|" in line)
+        if _PAGE_COLUMNS["input"] in _cells(header):
+            raise Problem(f"{_PAGE_PRICES}: a table outside this section also has the column "
+                          f"{_PAGE_COLUMNS['input']!r}: {header!r}")
     rows = {}  # By id, then by the prompts a row is for.
     for name, *cells in _table(prices_section, _PAGE_PRICES, ["Model", *_PAGE_COLUMNS.values()]):
         model_id, prompts, limit = _model(_PAGE_PRICES, name)
@@ -105,14 +111,12 @@ def _table(section: list[str], heading: str, columns: list[str]) -> list[list[st
             raise Problem(f"{heading}: {line!r} is HTML or code, which could hide a price")
         if "$" in line and "|" not in line and not line.startswith(_EXPLAINED):
             raise Problem(f"{heading}: {line!r} has a price outside the table")
-    # Only an empty line ends a table, and a row may have lost its first "|", so any "|" counts.
-    blocks = [list(block) for filled, block in groupby(section, key=bool) if filled]
-    tables = [block for block in blocks if any("|" in line for line in block)]
+    tables = _tables(section)
     if len(tables) != 1:
         raise Problem(f"{heading}: must have one table under it, smaller headings included, not {len(tables)}")
     rows = []
     for line in tables[0]:
-        cells = [_MARKS.sub("", " ".join(cell.split())) for cell in line.split("|")]
+        cells = _cells(line)
         if len(cells) != len(columns) + 2 or cells[0] or cells[-1]:
             raise Problem(f"{heading}: {line!r} is not a row of {len(columns)} cells")
         rows.append(cells[1:-1])
@@ -121,6 +125,18 @@ def _table(section: list[str], heading: str, columns: list[str]) -> list[list[st
     if len(rows) < 3 or not all(re.fullmatch(":?-+:?", cell) for cell in rows[1]):
         raise Problem(f"{heading}: the table must have a line of dashes and at least one row")
     return rows[2:]
+
+
+def _tables(lines: list[str]) -> list[list[str]]:
+    """The tables in some lines, each as its lines."""
+    # Only an empty line ends a table, and a row may have lost its first "|", so any "|" counts.
+    blocks = [list(block) for filled, block in groupby((line.strip() for line in lines), key=bool) if filled]
+    return [block for block in blocks if any("|" in line for line in block)]
+
+
+def _cells(line: str) -> list[str]:
+    """What is between the "|"s of a line, without footnote marks."""
+    return [_MARKS.sub("", " ".join(cell.split())) for cell in line.split("|")]
 
 
 def _model(heading: str, cell: str) -> tuple[str, str, Decimal]:
