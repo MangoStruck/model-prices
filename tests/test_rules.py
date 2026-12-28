@@ -136,10 +136,16 @@ class CheckModel(unittest.TestCase):
         self.refused([], "")
 
     def test_a_bad_model_id_is_refused(self):
-        for bad in ("gpt-5", "claude-Opus", "claude-../x", "claude-a\n", "claude-", "claude-" + "a" * 61, "", None, 5):
+        for bad in ("gpt-5", "claude-Opus", "claude-../x", "claude-a\n", "claude-", "claude-" + "a" * 61, "", None, 5,
+                    "claude-haiku-4-5-20251001", "claude-20251001"):
             with self.subTest(id=bad), self.assertRaises(Problem) as caught:
                 check_model(bad, doc(GOOD), TODAY)
             self.assertNotIn("\n", str(caught.exception))
+
+    def test_only_a_snapshot_date_at_the_end_makes_an_id_dated(self):
+        for good in ("claude-haiku-4-5", "claude-a-2025100", "claude-a-202510011", "claude-20251001-a"):
+            with self.subTest(id=good):
+                check_model(good, doc(GOOD), TODAY)
 
 
 class ReadJSON(unittest.TestCase):
@@ -241,7 +247,8 @@ class Joined(unittest.TestCase):
         self.refused("prices/claude-b.json")
 
     def test_a_file_that_is_not_a_model_is_refused(self):
-        for name in ("claude-c.txt", "claude-a.json.bak", "README.md",".DS_Store", "claude-Opus.json", "gpt-5.json"):
+        for name in ("claude-c.txt", "claude-a.json.bak", "README.md",".DS_Store", "claude-Opus.json", "gpt-5.json",
+                     "claude-haiku-4-5-20251001.json"):
             with self.subTest(name=name):
                 (self.prices / name).write_text(dumps(doc(GOOD)))
                 self.refused(name)

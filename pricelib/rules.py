@@ -1,8 +1,9 @@
 """The rules a price must pass before it is published, and the one document the site serves.
 
 GaugeGlass applies the same rules to what it downloads and drops what fails them. Here a failure stops the
-build instead, so the version already online stays. Two rules are only here: an unknown field is an error, because it
-is a typo, and so is a number of over 20 digits, because a few very long ones could fill the file.
+build instead, so the version already online stays. Three rules are only here: an unknown field is an error, because
+it is a typo, so is a field written twice, and so is a number of over 20 digits, because a few very long ones could
+fill the file.
 
 Values are quoted with repr() in messages, so text from a file cannot start a new line in a job's log.
 """
@@ -13,7 +14,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-MODEL_ID = re.compile(r"^claude-[a-z0-9-]{1,60}$")
+# Without a snapshot date: the app drops the date from an id before it looks up the price, so it would never find one.
+MODEL_ID = re.compile(r"^(?!.*-[0-9]{8}$)claude-[a-z0-9-]{1,60}$")
 PRICES = ("input", "cacheWrite5m", "cacheWrite1h", "cacheRead", "output")
 MAX_BYTES = 262_144  # The app stops reading here.
 MOST_DIGITS = 20
@@ -36,7 +38,7 @@ def one_line(message: object) -> str:
 def check_model(model_id: str, doc: dict, today: date) -> None:
     """Refuses a model's file, `{"revised": day, "prices": [entry, ...]}`, unless every rule holds."""
     if not (isinstance(model_id, str) and MODEL_ID.fullmatch(model_id)):
-        raise Problem(f"{f'prices/{model_id}.json'!r}: the name must match {MODEL_ID.pattern}")
+        raise Problem(f"{f'prices/{model_id}.json'!r}: the name must be a Claude model's id without a snapshot date")
     file = f"prices/{model_id}.json"
     _check_fields(file, "", doc, required=("revised", "prices"))
     check_recent(file, "revised", doc["revised"], today)
@@ -99,7 +101,7 @@ def joined(repo: Path, today: date) -> dict:
     models, revised = {}, ""
     for path in sorted(folder.iterdir()):
         if path.suffix != ".json" or not MODEL_ID.fullmatch(path.stem):
-            raise Problem(f"{f'prices/{path.name}'!r}: only model files named <model id>.json belong here")
+            raise Problem(f"{f'prices/{path.name}'!r}: only <model id>.json belongs here, without a snapshot date")
         doc = read_json(path)
         check_model(path.stem, doc, today)
         models[path.stem] = doc["prices"]
