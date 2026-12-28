@@ -40,7 +40,8 @@ def verdict(found: bytes | None, expected: dict, main_age: timedelta) -> str | N
     # A commit dated ahead by a wrong clock counts by its distance, or it would hide every failure until that day.
     if same(found, expected) or abs(main_age) < WAIT:
         return None
-    return f"{URL} does not serve what main holds, and main has not changed for 30 minutes or more."
+    return (f"{URL} does not serve what main holds, and main has not changed for 30 minutes or more. Look at "
+            "Cloudflare's last build, then at the domain, then at its bot settings.")
 
 
 def main() -> int:

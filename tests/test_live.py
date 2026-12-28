@@ -47,6 +47,11 @@ class Verdict(unittest.TestCase):
                 self.assertIn("30 minutes", live.verdict(served, EXPECTED, OLD))
                 self.assertIn(live.URL, live.verdict(served, EXPECTED, timedelta(days=9)))
 
+    def test_a_failure_says_where_to_look(self):
+        failure = live.verdict(None, EXPECTED, OLD)
+        places = [failure.index(place) for place in ("Cloudflare's last build", "the domain", "bot settings")]
+        self.assertEqual(places, sorted(places))
+
     def test_a_commit_from_a_wrong_clock_does_not_hide_a_failure(self):
         """A clock a few seconds off is normal. A commit dated years ahead would otherwise pass until then."""
         self.assertIsNone(live.verdict(None, EXPECTED, timedelta(seconds=-5)))
