@@ -595,6 +595,16 @@ class Publish(unittest.TestCase):
         # Why it got its branch is lost, so it waits for the owner even if the sources agree later.
         self.assertIn("Reason: many", self.gh()["pulls"][1]["body"].splitlines())
 
+    def test_a_price_change_opened_by_the_next_run_keeps_its_reason(self):
+        change = propose("claude-old", since(self.today, B), "price")
+        self.gh(refuse=["pr create"])
+        self.run_job(change, status=1)
+        self.gh(refuse=[])
+        self.run_job(change)
+        [opened] = self.gh()["pulls"]
+        self.assertEqual(opened["title"], "Change the price of claude-old")
+        self.assertIn("Reason: price", opened["body"].splitlines())
+
     def test_a_failed_lookup_changes_nothing_and_the_others_go_on(self):
         self.gh(refuse=[branch("claude-1", [], A)])
         done = self.run_job(new("claude-1"), new("claude-2"), checked=False, status=1)

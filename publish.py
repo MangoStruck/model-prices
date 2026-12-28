@@ -251,9 +251,9 @@ def main() -> int:
         return 1
     acts = [(change, partial(carry_out, change, models.get(change["id"], []), dates, today))
             for change in plan["changes"]]
-    # A model with a branch waits for the owner, whatever a later run finds. So with more than 4 new models, each gets
-    # its branch before any gets a pull request. Else a run could stop half way, the owner could merge one, and the
-    # next run would publish the rest as only 4.
+    # A change whose branch has no pull request gets one that waits for the owner, even if the sources agree by then.
+    # So with more than 4 new models, each gets its branch before any gets a pull request. Else a run could stop half
+    # way, the owner could merge one, and the next run would publish the rest as only 4.
     batch = [attempt(change["id"], partial(act, only_branch=True)) for change, act in acts if change["why"] == "many"]
     todo = [(change["id"], act) for change, act in acts if change["why"] != "many" or all(batch)]
     if plan["checked"]:
