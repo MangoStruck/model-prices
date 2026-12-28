@@ -1,0 +1,172 @@
+"""Reads Anthropic's pricing page and LiteLLM's public list into price entries, written as in `prices/`.
+
+The page decides, so anything on it that is not understood stops the run. LiteLLM's list can only confirm a price,
+so a row of it that cannot be used is skipped.
+"""
+
+import json
+import re
+from datetime import date
+from decimal import Decimal
+from itertools import groupby
+
+from pricelib.rules import Problem, check_model
+
+_PAGE_PRICES = "## Model pricing"
+_PAGE_COLUMNS = {"input": "Base input tokens", "cacheWrite5m": "5m cache writes", "cacheWrite1h": "1h cache writes",
+                 "cacheRead": "Cache hits and refreshes", "output": "Output tokens"}
+_PAGE_FAST = "### Fast mode pricing"
+
+_HEADING = re.compile(r"#{1,6} ")
+_MARKS = re.compile(r"(?:<sup>[0-9]+</sup>)+(?= |$)")  # Footnote marks, but never inside a price or a version.
+_NAME = re.compile(r"Claude(?: (?:[A-Z][A-Za-z]*|[0-9]+(?:\.[0-9]+)*))+")  # Not "Claude Opus 5.6 and Claude Opus 5.5".
+_PROMPTS = re.compile(r"\(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3})*) tokens\)")
+_PRICE = re.compile(r"\$([0-9]{1,9}(?:\.[0-9]{1,9})?)(?: USD)? / MTok")
+
+_LISTED = {"input": "input_cost_per_token", "cacheWrite5m": "cache_creation_input_token_cost",
+           "cacheWrite1h": "cache_creation_input_token_cost_above_1hr", "cacheRead": "cache_read_input_token_cost",
+           "output": "output_cost_per_token"}
+_LISTED_LONG = re.compile(rf"(?:{'|'.join(_LISTED.values())})_above_([0-9]+)k_tokens")
+_DATED = re.compile(r"-[0-9]{8}$")  # A snapshot, which is priced as the model it belongs to.
+
+
+def official(markdown: str) -> dict[str, dict]:
+    """Each model on Anthropic's pricing page, by id."""
+    rows = {}  # By id, then by the prompts a row is for.
+    for name, *cells in _table(markdown, _PAGE_PRICES, ["Model", *_PAGE_COLUMNS.values()]):
+        model_id, prompts, limit = _model(_PAGE_PRICES, name)
+        if prompts in rows.setdefault(model_id, {}):
+            raise Problem(f"{_PAGE_PRICES}: {name!r} is there twice")
+        prices = {field: _dollars(_PAGE_PRICES, name, cell) for field, cell in zip(_PAGE_COLUMNS, cells)}
+        rows[model_id][prompts] = limit, prices
+    found = {model_id: _joined(model_id, kinds) for model_id, kinds in rows.items()}
+    for name, *cells in _table(markdown, _PAGE_FAST, ["Model", "Input", "Output"]):
+        model_id, prompts, _ = _model(_PAGE_FAST, name)
+        entry = found.get(model_id)
+        if prompts or entry is None or "fast" in entry:
+            raise Problem(f"{_PAGE_FAST}: {name!r} must be the one row of a model that has a price")
+        price_in, price_out = (_dollars(_PAGE_FAST, name, cell) for cell in cells)
+        entry["fast"] = price_in / entry["input"]
+        if entry["fast"] != price_out / entry["output"]:
+            raise Problem(f"{_PAGE_FAST}: {name!r} multiplies input and output differently")
+        _check(_PAGE_FAST, model_id, entry)
+    return found
+
+
+def litellm(data: bytes) -> dict[str, dict]:
+    """Each Claude model in LiteLLM's list that can be used, by id."""
+    source = "LiteLLM's list"
+    try:
+        # Not `rules.parse_json`: a key repeated in some other provider's row is no reason to stop.
+        rows = json.loads(data.decode("utf-8"), parse_int=Decimal, parse_float=Decimal)
+    except (ValueError, ArithmeticError, RecursionError) as error:
+        raise Problem(f"{source}: is not readable JSON: {error}") from None
+    if not isinstance(rows, dict):
+        raise Problem(f"{source}: must be a JSON object")
+    found = {}
+    for model_id, row in rows.items():
+        if _DATED.search(model_id) or not isinstance(row, dict) or row.get("litellm_provider") != "anthropic":
+            continue
+        try:
+            entry = _listed(row)
+            _check(source, model_id, entry)
+        except (Problem, ArithmeticError):
+            continue
+        found[model_id] = entry
+    if not found:
+        raise Problem(f"{source}: has no Claude model that can be used")
+    return found
+
+
+def _table(page: str, heading: str, columns: list[str]) -> list[list[str]]:
+    """The rows of the one table under a heading, as cells without footnote marks."""
+    lines = [line.strip() for line in page.splitlines()]
+    if lines.count(heading) != 1:
+        raise Problem(f"{heading}: must be on the page once, not {lines.count(heading)} times")
+    section = lines[lines.index(heading) + 1:]
+    end = next((index for index, line in enumerate(section) if _HEADING.match(line)), len(section))
+    # Only an empty line ends a table, and a row may have lost its first "|", so any "|" counts.
+    blocks = [list(block) for filled, block in groupby(section[:end], key=bool) if filled]
+    tables = [block for block in blocks if any("|" in line for line in block)]
+    if len(tables) != 1:
+        raise Problem(f"{heading}: must have one table, not {len(tables)}")
+    rows = []
+    for line in tables[0]:
+        cells = [_MARKS.sub("", " ".join(cell.split())) for cell in line.split("|")]
+        if len(cells) != len(columns) + 2 or cells[0] or cells[-1]:
+            raise Problem(f"{heading}: {line!r} is not a row of {len(columns)} cells")
+        rows.append(cells[1:-1])
+    if rows[0] != columns:
+        raise Problem(f"{heading}: the columns must be {columns}, not {rows[0]}")
+    if len(rows) < 3 or not all(re.fullmatch(":?-+:?", cell) for cell in rows[1]):
+        raise Problem(f"{heading}: the table must have a line of dashes and at least one row")
+    return rows[2:]
+
+
+def _model(heading: str, cell: str) -> tuple[str, str, Decimal]:
+    """The id a name stands for, and the prompts its row is for: "up to" or "over" some tokens, or "" and 0 for all."""
+    name, before = cell, None
+    while name != before:  # Notes can hold notes, so the innermost go first.
+        name, before = re.sub(r"\([^()]*\)", " ", name), name
+    name = " ".join(name.split())
+    if not _NAME.fullmatch(name):
+        raise Problem(f"{heading}: {cell!r} is not the name of one Claude model")
+    limits = _PROMPTS.findall(cell)
+    if len(limits) > 1 or not limits and re.search("prompt|token", cell, re.IGNORECASE):
+        raise Problem(f"{heading}: {cell!r} does not say in known words which prompts it is for")
+    prompts, limit = limits[0] if limits else ("", "0")
+    return re.sub("[ .]", "-", name.lower()), prompts, Decimal(limit.replace(",", ""))
+
+
+def _dollars(heading: str, name: str, cell: str) -> Decimal:
+    price = _PRICE.fullmatch(cell)
+    if not price:
+        raise Problem(f"{heading}: {name!r} has {cell!r}, which is not a price like '$4 / MTok'")
+    return Decimal(price[1])
+
+
+def _joined(model_id: str, rows: dict[str, tuple[Decimal, dict]]) -> dict:
+    """One price entry from a model's one row, or from its two rows for shorter and longer prompts."""
+    if set(rows) == {""}:
+        _, entry = rows[""]
+    elif set(rows) == {"up to", "over"} and rows["up to"][0] == rows["over"][0]:
+        _, entry = rows["up to"]
+        limit, longer = rows["over"]
+        entry["longPrompt"] = {"over": limit} | longer
+    else:
+        raise Problem(f"{_PAGE_PRICES}: {model_id} needs either one row, or one for prompts up to and one for prompts "
+                      f"over the same number of tokens")
+    _check(_PAGE_PRICES, model_id, entry)
+    return entry
+
+
+def _listed(row: dict) -> dict:
+    """The price entry in a row of LiteLLM's list."""
+    entry = _per_million(row)
+    limits = {field[1] for field in map(_LISTED_LONG.fullmatch, row) if field}
+    if len(limits) > 1:
+        raise Problem("there is more than one long-prompt price")
+    for limit in limits:
+        entry["longPrompt"] = {"over": Decimal(limit) * 1000} | _per_million(row, f"_above_{limit}k_tokens")
+    other = row.get("provider_specific_entry")
+    if isinstance(other, dict) and "fast" in other:
+        entry["fast"] = other["fast"]
+    return entry
+
+
+def _per_million(row: dict, suffix: str = "") -> dict[str, Decimal]:
+    prices = {}
+    for name, field in _LISTED.items():
+        price = row.get(field + suffix)
+        if not isinstance(price, Decimal):
+            raise Problem(f"{field}{suffix} is not a number")
+        prices[name] = price * 1_000_000
+    return prices
+
+
+def _check(source: str, model_id: str, entry: dict) -> None:
+    """Applies the rules a price file must pass. Its date plays no part, so any will do."""
+    try:
+        check_model(model_id, {"revised": date.min.isoformat(), "prices": [entry]}, date.min)
+    except Problem as error:
+        raise Problem(f"{source}: {error}") from None
