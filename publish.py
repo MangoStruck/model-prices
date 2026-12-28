@@ -214,8 +214,8 @@ def carry_out(change: dict, held: list[dict], dates: dict[str, str], today: date
             gh("pr", "close", str(pulls[0]["number"]), "--repo", REPOSITORY, "--comment",
                "The two sources agree now, so the job published this model on main.")
         return "published"
-    if change["do"] == "publish":
-        why = "many"  # A run died before it opened this one, and why is lost. So it waits for the owner.
+    if action == "open-existing-branch" and why not in NEEDS_FILE:
+        why = "many"  # A run stopped before it opened this one, and why is lost. So it waits for the owner.
     title, body = pull_text(model_id, entry, why)
     if action == "open":
         send(commit(path, doc, "w", title, dates, today), name)

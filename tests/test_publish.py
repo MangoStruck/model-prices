@@ -592,7 +592,8 @@ class Publish(unittest.TestCase):
         self.run_job(propose("claude-1"), propose("claude-2"))
         self.assertEqual(self.branches(), before)
         self.assertEqual([pull["head"]["ref"] for pull in self.gh()["pulls"]], [names[1], names[0]])
-        self.assertIn("Reason: unconfirmed", self.gh()["pulls"][1]["body"].splitlines())
+        # Why it got its branch is lost, so it waits for the owner even if the sources agree later.
+        self.assertIn("Reason: many", self.gh()["pulls"][1]["body"].splitlines())
 
     def test_a_failed_lookup_changes_nothing_and_the_others_go_on(self):
         self.gh(refuse=[branch("claude-1", [], A)])
@@ -684,17 +685,31 @@ class Publish(unittest.TestCase):
             [opened] = self.gh()["pulls"]
             self.assertIn("Reason: many", opened["body"].splitlines())
 
-    def test_what_is_left_of_a_big_batch_waits_even_after_the_run_that_found_it_died(self):
-        """Once the owner merges one, the page has only 4 new models, which a later run could take for safe ones."""
+    def big_batch_that_died(self):
+        """Five new models: every branch is there, one request was opened and merged, and then the run was killed."""
         names = [branch(f"claude-{number}", [], A) for number in range(1, 6)]
         self.gh(kill=[f"--head {names[1]}"])
         self.run_job(*[propose(f"claude-{number}", why="many") for number in range(1, 6)], status=-signal.SIGKILL)
         [opened] = self.gh()["pulls"]
         self.git("update-ref", "refs/heads/main", names[0], cwd=self.remote)
         self.gh(kill=[], pulls=[opened | {"state": "closed", "merged_at": "2026-12-25T00:00:00Z"}])
+        return names
+
+    def test_what_is_left_of_a_big_batch_waits_even_after_the_run_that_found_it_died(self):
+        """Once the owner merges one, the page has only 4 new models, which a later run could take for safe ones."""
+        names = self.big_batch_that_died()
         self.run_job(*[new(f"claude-{number}") for number in range(2, 6)])
         self.assertEqual(self.subjects("main"), ["Add prices for claude-1"])
         self.assertEqual([pull["head"]["ref"] for pull in self.gh()["pulls"]], names)
+
+    def test_what_is_left_of_a_big_batch_waits_even_if_the_sources_disagree_first(self):
+        """A request opened as unconfirmed is published once the sources agree, and these must not be."""
+        names = self.big_batch_that_died()
+        self.run_job(*[propose(f"claude-{number}") for number in range(2, 6)])
+        self.run_job(*[new(f"claude-{number}") for number in range(2, 6)])
+        self.assertEqual(self.subjects("main"), ["Add prices for claude-1"])
+        self.assertEqual([(pull["head"]["ref"], pull["state"]) for pull in self.gh()["pulls"][1:]],
+                         [(name, "open") for name in names[1:]])
 
     def test_a_big_batch_gets_no_request_until_every_branch_is_there(self):
         changes = [propose(f"claude-{number}", why="many") for number in range(1, 6)]
