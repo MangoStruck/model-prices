@@ -6,6 +6,14 @@
       "cacheWrite5m": 18.75,
       "input": 15,
       "output": 76
+    },
+    {
+      "cacheRead": 1.5,
+      "cacheWrite1h": 30,
+      "cacheWrite5m": 18.75,
+      "from": "2026-12-29",
+      "input": 15,
+      "output": 75
     }
   ],
   "revised": "2026-12-29"
