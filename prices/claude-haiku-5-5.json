@@ -1,0 +1,20 @@
+{
+  "prices": [
+    {
+      "cacheRead": 0.01,
+      "cacheWrite1h": 0.2,
+      "cacheWrite5m": 0.125,
+      "input": 0.1,
+      "longPrompt": {
+        "cacheRead": 0.05,
+        "cacheWrite1h": 1,
+        "cacheWrite5m": 0.625,
+        "input": 0.5,
+        "output": 2.5,
+        "over": 100000
+      },
+      "output": 0.5
+    }
+  ],
+  "revised": "2026-12-25"
+}

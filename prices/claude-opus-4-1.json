@@ -1,0 +1,12 @@
+{
+  "prices": [
+    {
+      "cacheRead": 1.5,
+      "cacheWrite1h": 30,
+      "cacheWrite5m": 18.75,
+      "input": 15,
+      "output": 75
+    }
+  ],
+  "revised": "2026-12-25"
+}
